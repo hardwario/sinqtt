@@ -1,0 +1,124 @@
+# AGENTS.md
+
+Guidance for AI coding agents and contributors working on sinqtt. User documentation is in
+[README.md](README.md), and the release history is in [CHANGELOG.md](CHANGELOG.md).
+
+## Project
+
+sinqtt is an MQTT to InfluxDB bridge written in Rust: a binary (`src/main.rs`) on top of a
+library crate (`src/lib.rs`). Its configuration format follows the Python
+[mqtt2influxdb](https://github.com/hardwario/bch-mqtt2influxdb). Keep configurations
+compatible; any deliberate behaviour change must be listed in CHANGELOG.md.
+
+Data flow: MQTT event loop (`bridge/mqtt.rs`) → channel → processing task (`main.rs`,
+`bridge/processor.rs`) → `WriteBuffer` → `BatchWriter` (`bridge/batch.rs`) → InfluxDB
+(`bridge/influxdb.rs`). HTTP forwarding (`bridge/http.rs`) runs in the processing task.
+
+## Layout
+
+| Path | Contents |
+|------|----------|
+| `src/main.rs` | CLI entry point, logging, signals, daemon retry, wiring of the pipeline |
+| `src/cli.rs` | Command-line arguments (clap) |
+| `src/config/types.rs` | Configuration structs and lenient deserializers (ports and booleans from strings) |
+| `src/config/loader.rs` | YAML loading and `${VAR}` / `${VAR:default}` expansion |
+| `src/config/validation.rs` | All configuration checks (also run by `--test`), cron parsing |
+| `src/bridge/mqtt.rs` | MQTT connection, TLS, reconnection, unique receive timestamps |
+| `src/bridge/processor.rs` | Payload parsing, JSONPath, type conversion, topic and schedule matching, building points |
+| `src/bridge/influxdb.rs` | Points, line protocol escaping, v3/v2 write API, error classification |
+| `src/bridge/batch.rs` | Write buffer, batching, retries, splitting rejected v2 batches |
+| `src/bridge/http.rs` | HTTP forwarding |
+| `src/expr/` | Expression language (`parser.rs`, `evaluator.rs`) |
+| `src/error.rs` | Error types (`SinqttError`, `ConfigError`, `ExpressionError`) and `error_chain` |
+| `tests/` | Integration tests, fixtures and `stress_test.sh` |
+
+## Commands
+
+```bash
+cargo build
+cargo test
+cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+cargo audit
+cargo run -- -c tests/fixtures/sample-config.yml --test
+```
+
+CI runs formatting, Clippy, tests on Linux, macOS and Windows, `cargo audit`, and cross
+builds for `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`
+(`cross build --release --target <target>`). All of them must pass before merging.
+
+## Code rules
+
+- Never call `unwrap()` outside tests; Clippy denies it. Propagate errors with `?`. Use
+  `expect("why this cannot fail")` only for real invariants, such as a constant regex. In
+  tests, prefer `expect` with a message as well.
+- Handle every error: return it as `SinqttError` or `ConfigError` (defined with `thiserror`),
+  or log it with context. Do not ignore errors silently; if a `let _ =` is really intended,
+  add a comment saying why.
+- `unsafe` code is forbidden by a lint.
+- Log with `tracing`. Logs go to stderr. Format errors that have sources with
+  `error_chain(&e)`, so that the root cause, such as "Connection refused", is included.
+- Never make the MQTT event loop or the processing task wait for InfluxDB. Processing pushes
+  lines into `WriteBuffer`, and `BatchWriter` writes them in the background.
+- New configuration options need validation in `config/validation.rs`, tests in
+  `tests/config_tests.rs`, and documentation in README.md.
+- Keep `cargo fmt` and `cargo clippy -- -D warnings` clean. Comments explain why, not what.
+
+## Behaviour that must not regress
+
+Each of these is covered by tests and fixed a real bug:
+
+- Every MQTT message gets a distinct, increasing timestamp (`UniqueClock`). InfluxDB keeps only
+  one point per series and timestamp, so equal timestamps overwrite data.
+- Line protocol escaping includes `\n`, `\r` and `\t`, which prevents injecting points
+  through tag values.
+- Writes use `/api/v3/write_lp` and switch to `/api/v2/write` on HTTP 404 or 405.
+  Connection errors, 429 and 5xx are retried (`InfluxDbUnavailable`). Responses 400 and 422
+  mean rejected data (`InfluxDbRejected`); with the v2 API, the batch is split to isolate
+  the bad lines. Other errors drop the batch and are logged. The buffer holds at most
+  `MAX_BUFFERED_LINES` and drops the oldest lines beyond that.
+- Cron schedules use standard weekdays (0 and 7 are Sunday), local time, and require both
+  the day of month and the weekday to match when both are restricted.
+- Expressions use `f64` arithmetic: `/` is true division, `^` is right-associative, and
+  `-2 ^ 2` is `-4`.
+- `${VAR}` is expanded in values only, never in keys, and expanded values are not expanded
+  again.
+
+## Dependencies
+
+- Keep everything on the latest stable versions: `rust-version` in Cargo.toml is the current
+  stable Rust, crates are at their latest releases (`cargo update`, `cargo outdated`), and
+  GitHub Actions use their latest major versions. Dependabot opens weekly update PRs.
+- `cargo audit` must pass. An advisory may be ignored only in `.cargo/audit.toml`, with a
+  comment explaining why it does not affect sinqtt.
+- The project is MIT-licensed: use maintained crates with permissive licences (MIT,
+  Apache-2.0, BSD). Do not add copyleft dependencies such as GPL or AGPL.
+- Before using a library API, check the documentation for the version in Cargo.lock (docs.rs,
+  or a documentation tool such as the Context7 MCP server) rather than relying on memory.
+
+## Testing
+
+- Unit tests live next to the code in `#[cfg(test)]` modules; integration tests are in
+  `tests/`. Add tests for new behaviour, and a regression test for every bug fix.
+- `tests/influxdb_writer_tests.rs` runs a small mock HTTP server for testing the InfluxDB
+  writer (API selection, partial writes, retries, batching) without a real InfluxDB.
+- For end-to-end checks, run Mosquitto and InfluxDB 3 Core locally, start sinqtt with
+  `tests/fixtures/stress-test-config.yml` (settings come from environment variables such as
+  `INFLUXDB_TOKEN`), and run `tests/stress_test.sh`. InfluxDB 3 Core allows at most five
+  databases, and each write takes about a second because of its write-ahead log.
+
+## Commits, pull requests and releases
+
+- Use Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `build:`, `ci:`,
+  `chore:`). Work on a branch and open a pull request to `main`.
+- Document user-visible changes in README.md and in CHANGELOG.md
+  ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format).
+- To release: set the version in Cargo.toml (Cargo.lock follows), add a
+  `## [x.y.z] - YYYY-MM-DD` section to CHANGELOG.md, merge, then push the tag `vx.y.z`. The
+  release workflow checks that the tag matches Cargo.toml and that the changelog section
+  exists, builds the binaries for six platforms, and publishes the release with the
+  changelog section as its notes.
+- Never commit secrets. Configuration files and fixtures take tokens and passwords from
+  environment variables (`${INFLUXDB_TOKEN}`).
+- Do not commit tool-specific agent files (for example `CLAUDE.md`, `.claude/`, `.cursor/`).
+  This file is the shared instructions for all agents.
