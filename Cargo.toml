@@ -2,61 +2,64 @@
 name = "sinqtt"
 version = "1.0.1"
 edition = "2024"
+rust-version = "1.100"
 description = "MQTT to InfluxDB v3 bridge with flexible JSONPath transformation"
 license = "MIT"
 authors = ["HARDWARIO a.s. <ask@hardwario.com>"]
+repository = "https://github.com/hardwario/sinqtt"
+readme = "README.md"
+keywords = ["mqtt", "influxdb", "iot", "bridge", "jsonpath"]
+categories = ["command-line-utilities", "network-programming"]
 
 [features]
 default = []
-tls = ["rustls", "rustls-pemfile"]
+# MQTT TLS support is always compiled in since 1.1.0. The feature is kept so
+# existing `--features tls` build commands keep working.
+tls = []
 
 [dependencies]
-# Required per SPEC
+# MQTT client (TLS via rustls)
 rumqttc = "0.25"
-jsonpath-rust = "1.0"
+rustls = "0.23"
 
-# TLS (optional)
-rustls = { version = "0.23", optional = true }
-rustls-pemfile = { version = "2.0", optional = true }
+# JSONPath
+jsonpath-rust = "1.0"
 
 # Configuration
 serde = { version = "1.0", features = ["derive"] }
-serde_yaml = "0.9"
 serde_json = "1.0"
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
 
-# Async
-tokio = { version = "1.0", features = ["full"] }
+# Async runtime
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
 
 # CLI
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
 
-# HTTP
-reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "rustls-tls"] }
+# HTTP (InfluxDB writes and HTTP forwarding)
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 
-# Expression
-evalexpr = "13.1"
-
-# Cron
-cron = "0.15"
-chrono = "0.4"
+# Scheduling
+croner = { version = "5.0", default-features = false, features = ["std", "jiff"] }
+jiff = "1.1"
 
 # Compression
-flate2 = "1.0"
+flate2 = "1.1"
 
 # Utils
-base64 = "0.22"
+base64 = "0.23"
 hex = "0.4"
-regex = "1.0"
+regex = "1.13"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-tokio-test = "0.4"
-tempfile = "3.0"
-assert_cmd = "2.0"
-predicates = "3.0"
+assert_cmd = "2.2"
+predicates = "3.1"
+tempfile = "3.27"
+tokio = { version = "1.54", features = ["io-util", "net"] }
 
 [profile.release]
 opt-level = "z"     # Optimize for size
@@ -64,3 +67,9 @@ lto = true          # Link-Time Optimization
 codegen-units = 1   # Better optimization (slower compile)
 panic = "abort"     # Smaller binary, no unwinding
 strip = true        # Strip symbols
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"

@@ -17,9 +17,9 @@ fn test_parse_simple_json_number() {
         .parse_message("test/sensor1/temperature", b"25.5", 0)
         .unwrap();
 
-    assert_eq!(msg.topic, vec!["test", "sensor1", "temperature"]);
-    assert_eq!(msg.payload, json!(25.5));
-    assert_eq!(msg.qos, 0);
+    assert_eq!(msg.topic(), vec!["test", "sensor1", "temperature"]);
+    assert_eq!(*msg.payload(), json!(25.5));
+    assert_eq!(msg.qos(), 0);
 }
 
 #[test]
@@ -33,8 +33,8 @@ fn test_parse_object_json() {
         )
         .unwrap();
 
-    assert_eq!(msg.payload["temperature"], json!(23.5));
-    assert_eq!(msg.payload["humidity"], json!(65.2));
+    assert_eq!(msg.payload()["temperature"], json!(23.5));
+    assert_eq!(msg.payload()["humidity"], json!(65.2));
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn test_parse_empty_payload() {
     let processor = MessageProcessor::new(None);
     let msg = processor.parse_message("test/topic", b"", 0).unwrap();
 
-    assert_eq!(msg.payload, Value::Null);
+    assert_eq!(*msg.payload(), Value::Null);
 }
 
 #[test]
@@ -50,7 +50,7 @@ fn test_parse_raw_string_off() {
     let processor = MessageProcessor::new(None);
     let msg = processor.parse_message("test/topic", b"OFF", 0).unwrap();
 
-    assert_eq!(msg.payload, json!("OFF"));
+    assert_eq!(*msg.payload(), json!("OFF"));
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn test_parse_raw_string_on() {
         .parse_message("stat/device/power", b"ON", 0)
         .unwrap();
 
-    assert_eq!(msg.payload, json!("ON"));
+    assert_eq!(*msg.payload(), json!("ON"));
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn test_parse_raw_text_payload() {
         .parse_message("test/status", b"Device is running", 0)
         .unwrap();
 
-    assert_eq!(msg.payload, json!("Device is running"));
+    assert_eq!(*msg.payload(), json!("Device is running"));
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn test_parse_malformed_json_as_string() {
         .parse_message("test/topic", b"not valid json {", 0)
         .unwrap();
 
-    assert_eq!(msg.payload, json!("not valid json {"));
+    assert_eq!(*msg.payload(), json!("not valid json {"));
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn test_parse_array_json() {
         .parse_message("test/array", b"[1, 2, 3, 4, 5]", 0)
         .unwrap();
 
-    assert_eq!(msg.payload, json!([1, 2, 3, 4, 5]));
+    assert_eq!(*msg.payload(), json!([1, 2, 3, 4, 5]));
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn test_parse_string_json() {
         .parse_message("test/string", br#""hello world""#, 0)
         .unwrap();
 
-    assert_eq!(msg.payload, json!("hello world"));
+    assert_eq!(*msg.payload(), json!("hello world"));
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn test_parse_null_json() {
     let processor = MessageProcessor::new(None);
     let msg = processor.parse_message("test/null", b"null", 0).unwrap();
 
-    assert_eq!(msg.payload, Value::Null);
+    assert_eq!(*msg.payload(), Value::Null);
 }
 
 #[test]
@@ -116,10 +116,10 @@ fn test_parse_boolean_json() {
     let processor = MessageProcessor::new(None);
 
     let msg = processor.parse_message("test/bool", b"true", 0).unwrap();
-    assert_eq!(msg.payload, json!(true));
+    assert_eq!(*msg.payload(), json!(true));
 
     let msg = processor.parse_message("test/bool", b"false", 0).unwrap();
-    assert_eq!(msg.payload, json!(false));
+    assert_eq!(*msg.payload(), json!(false));
 }
 
 #[test]
@@ -128,8 +128,8 @@ fn test_parse_nested_json() {
     let payload = br#"{"sensor": {"readings": {"temp": 23.5, "humidity": 65}}}"#;
     let msg = processor.parse_message("test/nested", payload, 0).unwrap();
 
-    assert_eq!(msg.payload["sensor"]["readings"]["temp"], json!(23.5));
-    assert_eq!(msg.payload["sensor"]["readings"]["humidity"], json!(65));
+    assert_eq!(msg.payload()["sensor"]["readings"]["temp"], json!(23.5));
+    assert_eq!(msg.payload()["sensor"]["readings"]["humidity"], json!(65));
 }
 
 // ============================================================================
@@ -558,8 +558,8 @@ fn test_base64_decode() {
         .parse_message("test", payload.as_bytes(), 0)
         .unwrap();
 
-    assert!(msg.base64decoded.is_some());
-    let decoded = msg.base64decoded.as_ref().unwrap();
+    assert!(msg.base64decoded().is_some());
+    let decoded = msg.base64decoded().unwrap();
     let target = decoded.get("decoded").unwrap();
 
     assert_eq!(target.raw, b"Hello, World!");
@@ -584,7 +584,7 @@ fn test_base64_decode_binary_data() {
         .parse_message("test", payload.as_bytes(), 0)
         .unwrap();
 
-    let decoded = msg.base64decoded.as_ref().unwrap();
+    let decoded = msg.base64decoded().unwrap();
     let target = decoded.get("decoded").unwrap();
 
     assert_eq!(target.raw, binary_data);
@@ -604,7 +604,7 @@ fn test_base64_decode_missing_source_no_panic() {
         .unwrap();
 
     // Should not have base64decoded when source is missing
-    assert!(msg.base64decoded.is_none());
+    assert!(msg.base64decoded().is_none());
 }
 
 #[test]
@@ -621,7 +621,7 @@ fn test_base64_decode_invalid_base64_no_panic() {
         .unwrap();
 
     // Should not have base64decoded when decoding fails
-    assert!(msg.base64decoded.is_none());
+    assert!(msg.base64decoded().is_none());
 }
 
 // ============================================================================
@@ -819,19 +819,16 @@ fn test_build_message_object_with_base64decoded() {
 // Cron Schedule Tests
 // ============================================================================
 
-/// Helper to create a DateTime from components (all in UTC)
+/// Helper to create a wall-clock date and time.
 fn make_datetime(
-    year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-) -> chrono::DateTime<chrono::Utc> {
-    use chrono::{TimeZone, Utc};
-    Utc.with_ymd_and_hms(year, month, day, hour, minute, second)
-        .single()
-        .expect("Invalid datetime")
+    year: i16,
+    month: i8,
+    day: i8,
+    hour: i8,
+    minute: i8,
+    second: i8,
+) -> jiff::civil::DateTime {
+    jiff::civil::DateTime::new(year, month, day, hour, minute, second, 0).expect("Invalid datetime")
 }
 
 #[test]
@@ -918,9 +915,9 @@ fn test_schedule_every_5_minutes() {
 fn test_schedule_day_of_week() {
     let processor = MessageProcessor::new(None);
 
-    // cron crate uses 1-7 where 1=Sunday, 2=Monday, ..., 7=Saturday
-    // Every Monday at 09:00: "0 0 9 * * 2" (2 = Monday in this crate)
-    let schedule = "0 0 9 * * 2";
+    // Standard cron weekdays: 0 or 7 = Sunday, 1 = Monday, ..., 6 = Saturday
+    // Every Monday at 09:00 (6-field form with seconds)
+    let schedule = "0 0 9 * * 1";
 
     // 2025-01-13 is a Monday
     let monday = make_datetime(2025, 1, 13, 9, 0, 0);
@@ -1021,9 +1018,8 @@ fn test_schedule_mid_minute() {
 fn test_schedule_weekend_only() {
     let processor = MessageProcessor::new(None);
 
-    // cron crate uses 1-7 where 1=Sunday, 7=Saturday
-    // Saturday and Sunday only: "0 0 * * * 1,7" (1 = Sunday, 7 = Saturday)
-    let schedule = "0 0 * * * 1,7";
+    // Saturday and Sunday only (6 = Saturday, 0 = Sunday)
+    let schedule = "0 0 * * * 6,0";
 
     // 2025-01-11 is Saturday
     let saturday = make_datetime(2025, 1, 11, 12, 0, 0);
@@ -1036,6 +1032,47 @@ fn test_schedule_weekend_only() {
     // 2025-01-13 is Monday - should NOT match
     let monday = make_datetime(2025, 1, 13, 12, 0, 0);
     assert!(!processor.schedule_matches_at(schedule, monday));
+}
+
+#[test]
+fn test_schedule_weekdays_five_field() {
+    let processor = MessageProcessor::new(None);
+
+    // Monday to Friday at 08:00, standard 5-field cron (as in Python mqtt2influxdb)
+    for schedule in ["0 8 * * 1-5", "0 8 * * MON-FRI"] {
+        // 2025-01-13 Monday .. 2025-01-17 Friday
+        for day in 13..=17 {
+            assert!(
+                processor.schedule_matches_at(schedule, make_datetime(2025, 1, day, 8, 0, 0)),
+                "{schedule} should match 2025-01-{day}"
+            );
+        }
+        // 2025-01-18 Saturday, 2025-01-19 Sunday
+        assert!(!processor.schedule_matches_at(schedule, make_datetime(2025, 1, 18, 8, 0, 0)));
+        assert!(!processor.schedule_matches_at(schedule, make_datetime(2025, 1, 19, 8, 0, 0)));
+    }
+}
+
+#[test]
+fn test_schedule_sunday_as_zero_or_seven() {
+    let processor = MessageProcessor::new(None);
+    let sunday = make_datetime(2025, 1, 19, 12, 0, 0);
+
+    assert!(processor.schedule_matches_at("0 12 * * 0", sunday));
+    assert!(processor.schedule_matches_at("0 12 * * 7", sunday));
+    assert!(processor.schedule_matches_at("0 12 * * SUN", sunday));
+}
+
+#[test]
+fn test_schedule_day_of_month_and_weekday_both_required() {
+    let processor = MessageProcessor::new(None);
+
+    // 1st of the month AND Monday (as pycron does): 2024-07-01 was a Monday.
+    let schedule = "0 0 1 * 1";
+    assert!(processor.schedule_matches_at(schedule, make_datetime(2024, 7, 1, 0, 0, 0)));
+    // 2025-01-01 is a Wednesday, 2025-01-06 a Monday that is not the 1st.
+    assert!(!processor.schedule_matches_at(schedule, make_datetime(2025, 1, 1, 0, 0, 0)));
+    assert!(!processor.schedule_matches_at(schedule, make_datetime(2025, 1, 6, 0, 0, 0)));
 }
 
 #[test]

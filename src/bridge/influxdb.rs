@@ -1,21 +1,59 @@
 //! `InfluxDB` writer using line protocol over HTTP.
 
 use crate::config::InfluxDBConfig;
-use crate::error::SinqttError;
-use reqwest::Client;
+use crate::error::{SinqttError, error_chain};
+use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Write;
-use tracing::{debug, error};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
+use tracing::{debug, info, warn};
+
+/// Timeout for establishing a connection to `InfluxDB` or an HTTP endpoint.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout for a whole request, including the response.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Build the HTTP client shared by the `InfluxDB` writer and HTTP forwarder.
+pub(crate) fn http_client() -> Result<Client, SinqttError> {
+    Ok(Client::builder()
+        .user_agent(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()?)
+}
+
+/// `InfluxDB` write API in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteApi {
+    /// `/api/v3/write_lp` (`InfluxDB` 3 Core/Enterprise). Accepts partial
+    /// writes: valid lines are stored even if other lines in the batch fail.
+    V3,
+    /// `/api/v2/write` (`InfluxDB` 2.x, `InfluxDB` Cloud, and `InfluxDB` 3 compatibility).
+    V2,
+}
+
+const API_V3: u8 = 0;
+const API_V2: u8 = 1;
 
 /// `InfluxDB` writer for sending data points.
+///
+/// The writer first uses the `InfluxDB` 3 write API and switches to the v2
+/// API for good if the server does not provide it (HTTP 404 or 405).
 pub struct InfluxDBWriter {
     client: Client,
-    write_url: String,
+    v3_url: Url,
+    v2_url: Url,
     token: String,
     default_bucket: String,
     org: String,
     enable_gzip: bool,
+    api: AtomicU8,
 }
 
 impl InfluxDBWriter {
@@ -23,26 +61,42 @@ impl InfluxDBWriter {
     ///
     /// # Errors
     ///
-    /// This function is infallible but returns `Result` for API consistency.
+    /// Returns an error if the host does not form a valid URL or the HTTP
+    /// client cannot be created.
     pub fn new(config: &InfluxDBConfig) -> Result<Self, SinqttError> {
-        let client = Client::new();
-
-        // Build base URL with proper scheme
-        let base_url = if config.host.starts_with("http://") || config.host.starts_with("https://")
-        {
-            format!("{}:{}", config.host, config.port)
+        // `host` may include a scheme (https://...); plain HTTP is the default.
+        let host = config.host.trim_end_matches('/');
+        let base_url = if host.starts_with("http://") || host.starts_with("https://") {
+            format!("{host}:{}", config.port)
         } else {
-            format!("http://{}:{}", config.host, config.port)
+            format!("http://{host}:{}", config.port)
         };
+        let (v3_url, v2_url) = Url::parse(&base_url)
+            .and_then(|base| Ok((base.join("/api/v3/write_lp")?, base.join("/api/v2/write")?)))
+            .map_err(|e| {
+                SinqttError::InfluxDb(format!("invalid InfluxDB URL '{base_url}': {e}"))
+            })?;
 
         Ok(Self {
-            client,
-            write_url: base_url,
+            client: http_client()?,
+            v3_url,
+            v2_url,
             token: config.token.clone(),
             org: config.org.clone(),
             default_bucket: config.bucket.clone(),
             enable_gzip: config.enable_gzip,
+            api: AtomicU8::new(API_V3),
         })
+    }
+
+    /// The write API currently in use.
+    #[must_use]
+    pub fn api(&self) -> WriteApi {
+        if self.api.load(Ordering::Relaxed) == API_V2 {
+            WriteApi::V2
+        } else {
+            WriteApi::V3
+        }
     }
 
     /// Write a point to `InfluxDB`.
@@ -55,16 +109,10 @@ impl InfluxDBWriter {
         point: &Point,
         bucket: Option<&str>,
     ) -> Result<(), SinqttError> {
-        let bucket = bucket.unwrap_or(&self.default_bucket);
-        let url = format!(
-            "{}/api/v2/write?org={}&bucket={}&precision=ns",
-            self.write_url, self.org, bucket
-        );
-
         let line = point.to_line_protocol();
         debug!("Writing to InfluxDB: {}", line);
-
-        self.send_write_request(&url, line).await
+        self.write_lines(bucket.unwrap_or(&self.default_bucket), &[line])
+            .await
     }
 
     /// Write multiple points to `InfluxDB` in a single request.
@@ -77,62 +125,165 @@ impl InfluxDBWriter {
         points: &[Point],
         bucket: Option<&str>,
     ) -> Result<(), SinqttError> {
-        if points.is_empty() {
-            return Ok(());
-        }
-
-        let bucket = bucket.unwrap_or(&self.default_bucket);
-        let url = format!(
-            "{}/api/v2/write?org={}&bucket={}&precision=ns",
-            self.write_url, self.org, bucket
-        );
-
-        let lines: Vec<String> = points.iter().map(|p| p.to_line_protocol()).collect();
-        let body = lines.join("\n");
-        debug!("Writing {} points to InfluxDB", points.len());
-
-        self.send_write_request(&url, body).await
+        let lines: Vec<String> = points.iter().map(Point::to_line_protocol).collect();
+        self.write_lines(bucket.unwrap_or(&self.default_bucket), &lines)
+            .await
     }
 
-    /// Send write request with optional gzip compression.
-    async fn send_write_request(&self, url: &str, body: String) -> Result<(), SinqttError> {
-        let mut request = self
-            .client
-            .post(url)
-            .header("Authorization", format!("Token {}", self.token))
-            .header("Content-Type", "text/plain; charset=utf-8");
+    /// Write line protocol lines to `bucket` in a single request.
+    ///
+    /// With the v3 API, lines that `InfluxDB` rejects are logged and the rest
+    /// are stored; this counts as success.
+    ///
+    /// # Errors
+    ///
+    /// [`SinqttError::InfluxDbUnavailable`] for failures worth retrying
+    /// (connection errors, timeouts, HTTP 429 and 5xx),
+    /// [`SinqttError::InfluxDbRejected`] when the data was rejected (HTTP 400
+    /// or 422), and [`SinqttError::InfluxDb`] for anything else.
+    pub async fn write_lines(&self, bucket: &str, lines: &[String]) -> Result<(), SinqttError> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let body = self.encode_body(lines)?;
 
-        let body_bytes = if self.enable_gzip {
-            // Compress with gzip
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder.write_all(body.as_bytes())?;
-            let compressed = encoder.finish()?;
-            request = request.header("Content-Encoding", "gzip");
-            compressed
-        } else {
-            body.into_bytes()
-        };
-
-        let response = request.body(body_bytes).send().await?;
-
-        if !response.status().is_success() {
+        if self.api() == WriteApi::V3 {
+            let request = self
+                .client
+                .post(self.v3_url.clone())
+                .query(&[("db", bucket), ("precision", "nanosecond")]);
+            let response = self.send(request, body.clone()).await?;
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            error!("InfluxDB write failed: {} - {}", status, body);
-            return Err(SinqttError::InfluxDb(format!(
-                "Write failed with status {}: {}",
-                status, body
-            )));
+
+            if status.is_success() {
+                return Ok(());
+            }
+            if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+                info!("InfluxDB does not provide /api/v3/write_lp ({status}); using /api/v2/write");
+                self.api.store(API_V2, Ordering::Relaxed);
+            } else {
+                let text = response.text().await.unwrap_or_default();
+                if status == StatusCode::BAD_REQUEST
+                    && let Some(rejected) = parse_partial_write(&text)
+                {
+                    log_rejected_lines(bucket, lines.len(), &rejected);
+                    return Ok(());
+                }
+                return Err(status_error(bucket, status, &text));
+            }
         }
 
-        Ok(())
+        let request = self.client.post(self.v2_url.clone()).query(&[
+            ("org", self.org.as_str()),
+            ("bucket", bucket),
+            ("precision", "ns"),
+        ]);
+        let response = self.send(request, body).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = response.text().await.unwrap_or_default();
+        Err(status_error(bucket, status, &text))
+    }
+
+    /// Join lines into a request body, gzip-compressed if enabled.
+    fn encode_body(&self, lines: &[String]) -> Result<Vec<u8>, SinqttError> {
+        let body = lines.join("\n");
+        if !self.enable_gzip {
+            return Ok(body.into_bytes());
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(body.as_bytes())?;
+        Ok(encoder.finish()?)
+    }
+
+    /// Add headers and body, and send the request.
+    async fn send(
+        &self,
+        mut request: reqwest::RequestBuilder,
+        body: Vec<u8>,
+    ) -> Result<reqwest::Response, SinqttError> {
+        request = request
+            .header("Authorization", format!("Token {}", self.token))
+            .header("Content-Type", "text/plain; charset=utf-8");
+        if self.enable_gzip {
+            request = request.header("Content-Encoding", "gzip");
+        }
+        request
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| SinqttError::InfluxDbUnavailable(error_chain(&e)))
     }
 
     /// Get the default bucket name.
     #[must_use]
     pub fn default_bucket(&self) -> &str {
         &self.default_bucket
+    }
+}
+
+/// Map an unsuccessful HTTP status to an error, marking retryable ones.
+fn status_error(bucket: &str, status: StatusCode, body: &str) -> SinqttError {
+    let message = format!(
+        "write to bucket '{bucket}' failed with status {status}: {}",
+        body.trim()
+    );
+    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        SinqttError::InfluxDbUnavailable(message)
+    } else if status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY {
+        SinqttError::InfluxDbRejected(message)
+    } else {
+        SinqttError::InfluxDb(message)
+    }
+}
+
+/// A line rejected in a partial write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RejectedLine {
+    line_number: u64,
+    error_message: String,
+}
+
+/// Parse an `InfluxDB` 3 partial-write response, which lists rejected lines:
+/// `{"error": "partial write ...", "data": [{"error_message": ..., "line_number": 2, ...}]}`
+fn parse_partial_write(body: &str) -> Option<Vec<RejectedLine>> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let error = value.get("error")?.as_str()?;
+    if !error.contains("partial write") {
+        return None;
+    }
+    let rejected = value
+        .get("data")?
+        .as_array()?
+        .iter()
+        .map(|item| RejectedLine {
+            line_number: item
+                .get("line_number")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            error_message: item
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        })
+        .collect();
+    Some(rejected)
+}
+
+fn log_rejected_lines(bucket: &str, total: usize, rejected: &[RejectedLine]) {
+    const SHOWN: usize = 5;
+    warn!(
+        "InfluxDB rejected {} of {total} points in bucket '{bucket}'",
+        rejected.len()
+    );
+    for line in rejected.iter().take(SHOWN) {
+        warn!("  line {}: {}", line.line_number, line.error_message);
+    }
+    if rejected.len() > SHOWN {
+        warn!("  ... and {} more", rejected.len() - SHOWN);
     }
 }
 
@@ -171,7 +322,7 @@ impl FieldValue {
                 } else if let Some(u) = n.as_u64() {
                     Some(Self::UInt(u))
                 } else {
-                    n.as_f64().map(Self::Float)
+                    n.as_f64().filter(|f| f.is_finite()).map(Self::Float)
                 }
             }
             Value::String(s) => Some(Self::String(s.clone())),
@@ -259,10 +410,13 @@ impl Point {
         self
     }
 
-    /// Set the timestamp from a chrono `DateTime`.
+    /// Set the timestamp from a `jiff::Timestamp`.
+    ///
+    /// Timestamps outside the range of `InfluxDB` nanosecond timestamps
+    /// (years 1677 to 2262) leave the point without a timestamp.
     #[must_use]
-    pub fn timestamp_from_datetime(mut self, dt: chrono::DateTime<chrono::Utc>) -> Self {
-        self.timestamp = Some(dt.timestamp_nanos_opt().unwrap_or(0));
+    pub fn timestamp_from(mut self, ts: jiff::Timestamp) -> Self {
+        self.timestamp = i64::try_from(ts.as_nanosecond()).ok();
         self
     }
 
@@ -295,23 +449,20 @@ impl Point {
         field_pairs.sort_by_key(|(k, _)| *k);
         let field_strs: Vec<String> = field_pairs
             .iter()
+            // Line protocol has no representation for NaN or infinity.
+            .filter(|(_, value)| !matches!(value, FieldValue::Float(f) if !f.is_finite()))
             .map(|(key, value)| {
                 let escaped_key = escape_field_key(key);
                 let value_str = match value {
-                    FieldValue::Float(f) => {
-                        // Ensure we always have decimal point for floats
-                        if f.fract() == 0.0 {
-                            format!("{}.0", f)
-                        } else {
-                            format!("{}", f)
-                        }
-                    }
-                    FieldValue::Int(i) => format!("{}i", i),
-                    FieldValue::UInt(u) => format!("{}u", u),
+                    // Always write a decimal point so InfluxDB stores a float.
+                    FieldValue::Float(f) if f.fract() == 0.0 => format!("{f}.0"),
+                    FieldValue::Float(f) => format!("{f}"),
+                    FieldValue::Int(i) => format!("{i}i"),
+                    FieldValue::UInt(u) => format!("{u}u"),
                     FieldValue::String(s) => format!("\"{}\"", escape_string_value(s)),
-                    FieldValue::Bool(b) => format!("{}", b),
+                    FieldValue::Bool(b) => format!("{b}"),
                 };
-                format!("{}={}", escaped_key, value_str)
+                format!("{escaped_key}={value_str}")
             })
             .collect();
         line.push_str(&field_strs.join(","));
@@ -326,26 +477,41 @@ impl Point {
     }
 }
 
+/// Escape `s` for line protocol, backslash-escaping `special` characters.
+///
+/// Line breaks and tabs are always written as `\n`, `\r` and `\t` so that a
+/// value can never start a new line (which would inject another point).
+fn escape(s: &str, special: &[char]) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if special.contains(&c) => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn escape_measurement(s: &str) -> String {
-    s.replace(',', "\\,").replace(' ', "\\ ")
+    escape(s, &[',', ' '])
 }
 
 fn escape_tag_key(s: &str) -> String {
-    s.replace(',', "\\,")
-        .replace('=', "\\=")
-        .replace(' ', "\\ ")
+    escape(s, &[',', '=', ' '])
 }
 
 fn escape_tag_value(s: &str) -> String {
-    s.replace(',', "\\,")
-        .replace('=', "\\=")
-        .replace(' ', "\\ ")
+    escape(s, &[',', '=', ' '])
 }
 
 fn escape_field_key(s: &str) -> String {
-    s.replace(',', "\\,")
-        .replace('=', "\\=")
-        .replace(' ', "\\ ")
+    escape(s, &[',', '=', ' '])
 }
 
 fn escape_string_value(s: &str) -> String {
@@ -490,6 +656,76 @@ mod tests {
         let point = Point::new("event").field("path", FieldValue::String(r"C:\Users\test".into()));
 
         assert_eq!(point.to_line_protocol(), r#"event path="C:\\Users\\test""#);
+    }
+
+    #[test]
+    fn test_line_protocol_newlines_cannot_inject_lines() {
+        let point = Point::new("m\nx")
+            .tag("t", "a\nb\rc\td")
+            .field("f\nk", FieldValue::Int(1));
+
+        let line = point.to_line_protocol();
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert_eq!(line, r"m\nx,t=a\nb\rc\td f\nk=1i");
+    }
+
+    #[test]
+    fn test_line_protocol_escape_equals_and_comma() {
+        let point = Point::new("a,b")
+            .tag("k=1", "v,2")
+            .field("f=x", FieldValue::Int(1));
+
+        assert_eq!(point.to_line_protocol(), r"a\,b,k\=1=v\,2 f\=x=1i");
+    }
+
+    #[test]
+    fn test_field_value_from_json_large_unsigned() {
+        let json = serde_json::json!(u64::MAX);
+        assert_eq!(
+            FieldValue::from_json(&json),
+            Some(FieldValue::UInt(u64::MAX))
+        );
+    }
+
+    #[test]
+    fn test_timestamp_from_jiff() {
+        let ts = jiff::Timestamp::from_second(1_609_459_200).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+        let point = Point::new("m")
+            .field("v", FieldValue::Int(1))
+            .timestamp_from(ts);
+        assert_eq!(point.timestamp, Some(1_609_459_200_000_000_000));
+    }
+
+    #[test]
+    fn test_parse_partial_write() {
+        let body = r#"{"error":"partial write of line protocol occurred","data":[{"error_message":"invalid column type","line_number":2,"original_line":"m v=1i"},{"error_message":"No fields were provided","line_number":4,"original_line":"broken"}]}"#;
+        let rejected = parse_partial_write(body).expect("partial write response");
+        assert_eq!(rejected.len(), 2);
+        assert_eq!(rejected[0].line_number, 2);
+        assert_eq!(rejected[1].error_message, "No fields were provided");
+    }
+
+    #[test]
+    fn test_parse_partial_write_other_errors() {
+        assert!(parse_partial_write(r#"{"error":"database not found"}"#).is_none());
+        assert!(parse_partial_write("Not found").is_none());
+    }
+
+    #[test]
+    fn test_status_error_classification() {
+        let kind = |status| match status_error("b", status, "") {
+            SinqttError::InfluxDbUnavailable(_) => "retry",
+            SinqttError::InfluxDbRejected(_) => "rejected",
+            _ => "other",
+        };
+        assert_eq!(kind(StatusCode::SERVICE_UNAVAILABLE), "retry");
+        assert_eq!(kind(StatusCode::INTERNAL_SERVER_ERROR), "retry");
+        assert_eq!(kind(StatusCode::TOO_MANY_REQUESTS), "retry");
+        assert_eq!(kind(StatusCode::BAD_REQUEST), "rejected");
+        assert_eq!(kind(StatusCode::UNPROCESSABLE_ENTITY), "rejected");
+        assert_eq!(kind(StatusCode::UNAUTHORIZED), "other");
+        assert_eq!(kind(StatusCode::NOT_FOUND), "other");
+        assert_eq!(kind(StatusCode::PAYLOAD_TOO_LARGE), "other");
     }
 
     #[test]

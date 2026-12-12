@@ -4,7 +4,7 @@
 //! ported from Python `test_integration.py`.
 
 use serde_json::json;
-use sinqtt::bridge::{FieldValue, MessageProcessor, Point};
+use sinqtt::bridge::{MessageProcessor, Point};
 use sinqtt::config::{FieldConfig, FieldSpec, PointConfig};
 use std::collections::HashMap;
 
@@ -62,59 +62,18 @@ fn make_typed_point_config(
     }
 }
 
-/// Simulate processing a message and building an InfluxDB point.
+/// Process a message the way the bridge does: match the topic, then build the point.
 fn process_message_to_point(
     processor: &MessageProcessor,
     point_config: &PointConfig,
     topic: &str,
     payload: &[u8],
 ) -> Option<Point> {
-    // Parse the message
     let parsed = processor.parse_message(topic, payload, 0).ok()?;
-
-    // Check if topic matches
     if !processor.topic_matches(&point_config.topic, topic) {
         return None;
     }
-
-    // Get measurement name
-    let measurement = match processor.get_value(&point_config.measurement, &parsed)? {
-        serde_json::Value::String(s) => s,
-        v => v.to_string().trim_matches('"').to_string(),
-    };
-
-    // Build point
-    let mut point = Point::new(&measurement);
-
-    // Add tags
-    for (tag_name, tag_spec) in &point_config.tags {
-        if let Some(value) = processor.get_value(tag_spec, &parsed) {
-            let tag_value = match value {
-                serde_json::Value::String(s) => s,
-                v => v.to_string().trim_matches('"').to_string(),
-            };
-            if !tag_value.is_empty() {
-                point.add_tag(tag_name, &tag_value);
-            }
-        }
-    }
-
-    // Add fields
-    let mut fields_added = 0;
-    for (field_name, field_spec) in &point_config.fields {
-        if let Some(value) = processor.extract_field(field_spec, &parsed)
-            && let Some(field_value) = FieldValue::from_json(&value)
-        {
-            point.add_field(field_name, field_value);
-            fields_added += 1;
-        }
-    }
-
-    if fields_added == 0 {
-        return None;
-    }
-
-    Some(point)
+    processor.build_point(point_config, &parsed)
 }
 
 // ============================================================================
@@ -450,7 +409,7 @@ fn test_empty_payload_as_null() {
     let processor = MessageProcessor::new(None);
     let parsed = processor.parse_message("test/topic", b"", 0).unwrap();
 
-    assert_eq!(parsed.payload, serde_json::Value::Null);
+    assert_eq!(*parsed.payload(), serde_json::Value::Null);
 }
 
 #[test]
@@ -460,7 +419,7 @@ fn test_invalid_json_as_string() {
         .parse_message("test/topic", b"not json", 0)
         .unwrap();
 
-    assert_eq!(parsed.payload, json!("not json"));
+    assert_eq!(*parsed.payload(), json!("not json"));
 }
 
 // ============================================================================
@@ -597,7 +556,7 @@ fn test_qos_preserved() {
         let parsed = processor
             .parse_message("test/topic", b"payload", qos)
             .unwrap();
-        assert_eq!(parsed.qos, qos);
+        assert_eq!(parsed.qos(), qos);
     }
 }
 

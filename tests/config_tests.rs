@@ -1,8 +1,9 @@
 //! Comprehensive tests for configuration module.
 
-use sinqtt::config::{Config, FieldSpec};
+use sinqtt::config::{Config, FieldSpec, parse_config_with_env};
 use sinqtt::error::ConfigError;
 use sinqtt::load_config;
+use std::collections::HashMap;
 use std::io::Write;
 use tempfile::NamedTempFile;
 
@@ -524,13 +525,22 @@ fn test_load_invalid_yaml() {
 
 // ============================================================================
 // Environment Variable Tests
+//
+// These use `parse_config_with_env` with an explicit variable map instead of
+// mutating the process environment, which is unsound while tests run in
+// parallel threads.
 // ============================================================================
+
+fn parse_with_env(yaml: &str, vars: &[(&str, &str)]) -> Result<Config, ConfigError> {
+    let vars: HashMap<String, String> = vars
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    parse_config_with_env(yaml, |name| vars.get(name).cloned())
+}
 
 #[test]
 fn test_env_var_substitution() {
-    // SAFETY: Test is single-threaded
-    unsafe { std::env::set_var("SINQTT_TEST_TOKEN", "secret-token-123") };
-
     let yaml = r#"
 mqtt:
   host: localhost
@@ -546,18 +556,12 @@ points:
     fields:
       value: "$.payload"
 "#;
-    let config = load_yaml_config(yaml).unwrap();
+    let config = parse_with_env(yaml, &[("SINQTT_TEST_TOKEN", "secret-token-123")]).unwrap();
     assert_eq!(config.influxdb.token, "secret-token-123");
-
-    // SAFETY: Test is single-threaded
-    unsafe { std::env::remove_var("SINQTT_TEST_TOKEN") };
 }
 
 #[test]
 fn test_env_var_with_default() {
-    // SAFETY: Test is single-threaded
-    unsafe { std::env::remove_var("SINQTT_NONEXISTENT_VAR") };
-
     let yaml = r#"
 mqtt:
   host: ${SINQTT_NONEXISTENT_VAR:localhost}
@@ -573,15 +577,12 @@ points:
     fields:
       value: "$.payload"
 "#;
-    let config = load_yaml_config(yaml).unwrap();
+    let config = parse_with_env(yaml, &[]).unwrap();
     assert_eq!(config.mqtt.host, "localhost");
 }
 
 #[test]
 fn test_env_var_with_default_override() {
-    // SAFETY: Test is single-threaded
-    unsafe { std::env::set_var("SINQTT_MQTT_HOST", "mqtt.example.com") };
-
     let yaml = r#"
 mqtt:
   host: ${SINQTT_MQTT_HOST:localhost}
@@ -597,18 +598,12 @@ points:
     fields:
       value: "$.payload"
 "#;
-    let config = load_yaml_config(yaml).unwrap();
+    let config = parse_with_env(yaml, &[("SINQTT_MQTT_HOST", "mqtt.example.com")]).unwrap();
     assert_eq!(config.mqtt.host, "mqtt.example.com");
-
-    // SAFETY: Test is single-threaded
-    unsafe { std::env::remove_var("SINQTT_MQTT_HOST") };
 }
 
 #[test]
 fn test_env_var_missing_raises_error() {
-    // SAFETY: Test is single-threaded
-    unsafe { std::env::remove_var("SINQTT_MISSING_TOKEN") };
-
     let yaml = r#"
 mqtt:
   host: localhost
@@ -624,7 +619,7 @@ points:
     fields:
       value: "$.payload"
 "#;
-    let result = load_yaml_config(yaml);
+    let result = parse_with_env(yaml, &[]);
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(err.to_string().contains("SINQTT_MISSING_TOKEN"));
@@ -632,12 +627,6 @@ points:
 
 #[test]
 fn test_multiple_env_vars_in_string() {
-    // SAFETY: Test is single-threaded
-    unsafe {
-        std::env::set_var("SINQTT_HTTP_HOST", "api.example.com");
-        std::env::set_var("SINQTT_HTTP_PORT", "443");
-    }
-
     let yaml = r#"
 mqtt:
   host: localhost
@@ -656,17 +645,323 @@ points:
     fields:
       value: "$.payload"
 "#;
-    let config = load_yaml_config(yaml).unwrap();
+    let config = parse_with_env(
+        yaml,
+        &[
+            ("SINQTT_HTTP_HOST", "api.example.com"),
+            ("SINQTT_HTTP_PORT", "443"),
+        ],
+    )
+    .unwrap();
     assert_eq!(
         config.http.unwrap().destination,
         "https://api.example.com:443/api"
     );
+}
 
-    // SAFETY: Test is single-threaded
-    unsafe {
-        std::env::remove_var("SINQTT_HTTP_HOST");
-        std::env::remove_var("SINQTT_HTTP_PORT");
+/// The README example: numbers and booleans from environment variables.
+#[test]
+fn test_env_var_for_ports_and_booleans() {
+    let yaml = r#"
+mqtt:
+  host: ${SINQTT_MQTT_HOST:localhost}
+  port: ${SINQTT_MQTT_PORT:1883}
+  username: ${SINQTT_MQTT_USERNAME:}
+  password: ${SINQTT_MQTT_PASSWORD:}
+influxdb:
+  host: ${SINQTT_INFLUXDB_HOST:localhost}
+  port: ${SINQTT_INFLUXDB_PORT:8181}
+  token: ${SINQTT_INFLUXDB_TOKEN}
+  org: ${SINQTT_INFLUXDB_ORG:default}
+  bucket: ${SINQTT_INFLUXDB_BUCKET:metrics}
+  enable_gzip: ${SINQTT_INFLUXDB_GZIP:false}
+points:
+  - measurement: test
+    topic: test/#
+    fields:
+      value: "$.payload"
+"#;
+    let config = parse_with_env(
+        yaml,
+        &[
+            ("SINQTT_INFLUXDB_TOKEN", "token"),
+            ("SINQTT_MQTT_PORT", "8883"),
+            ("SINQTT_INFLUXDB_GZIP", "true"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(config.mqtt.port, 8883);
+    assert_eq!(config.influxdb.port, 8181);
+    assert!(config.influxdb.enable_gzip);
+    // Empty defaults mean "not set".
+    assert_eq!(config.mqtt.username, None);
+    assert_eq!(config.mqtt.password, None);
+}
+
+#[test]
+fn test_env_var_invalid_port_rejected() {
+    let yaml = r#"
+mqtt:
+  host: localhost
+  port: ${SINQTT_MQTT_PORT}
+influxdb:
+  host: localhost
+  token: test-token
+  org: test-org
+  bucket: test-bucket
+points:
+  - measurement: test
+    topic: test/#
+    fields:
+      value: "$.payload"
+"#;
+    assert!(parse_with_env(yaml, &[("SINQTT_MQTT_PORT", "not-a-port")]).is_err());
+    assert!(parse_with_env(yaml, &[("SINQTT_MQTT_PORT", "70000")]).is_err());
+}
+
+#[test]
+fn test_env_var_empty_cafile_disables_tls() {
+    let yaml = r#"
+mqtt:
+  host: localhost
+  port: 1883
+  cafile: ${SINQTT_MQTT_CAFILE:}
+influxdb:
+  host: localhost
+  token: test-token
+  org: test-org
+  bucket: test-bucket
+points:
+  - measurement: test
+    topic: test/#
+    fields:
+      value: "$.payload"
+"#;
+    let config = parse_with_env(yaml, &[]).unwrap();
+    assert!(config.mqtt.cafile.is_none());
+}
+
+// ============================================================================
+// Validation Tests
+// ============================================================================
+
+/// Build a config with one point whose body is `point` (indented YAML).
+fn config_with_point(point: &str) -> String {
+    format!(
+        r#"
+mqtt:
+  host: localhost
+  port: 1883
+influxdb:
+  host: localhost
+  token: test-token
+  org: test-org
+  bucket: test-bucket
+points:
+  - measurement: test
+{point}
+"#
+    )
+}
+
+#[test]
+fn test_invalid_field_jsonpath_rejected() {
+    let yaml = config_with_point(
+        r#"    topic: test/#
+    fields:
+      value: "$.payload[[["
+"#,
+    );
+    let err = parse_with_env(&yaml, &[]).unwrap_err();
+    assert!(matches!(err, ConfigError::InvalidJsonPath(_)), "{err}");
+    assert!(err.to_string().contains("field 'value'"), "{err}");
+}
+
+#[test]
+fn test_invalid_tag_jsonpath_rejected() {
+    let yaml = config_with_point(
+        r#"    topic: test/#
+    fields:
+      value: "$.payload"
+    tags:
+      id: "$.topic[["
+"#,
+    );
+    assert!(matches!(
+        parse_with_env(&yaml, &[]),
+        Err(ConfigError::InvalidJsonPath(_))
+    ));
+}
+
+#[test]
+fn test_invalid_expression_rejected() {
+    let yaml = config_with_point(
+        r#"    topic: test/#
+    fields:
+      value: "= 1 + (("
+"#,
+    );
+    assert!(matches!(
+        parse_with_env(&yaml, &[]),
+        Err(ConfigError::InvalidExpression(_))
+    ));
+}
+
+#[test]
+fn test_unknown_field_type_rejected() {
+    let yaml = config_with_point(
+        r#"    topic: test/#
+    fields:
+      value:
+        value: "$.payload"
+        type: double
+"#,
+    );
+    let err = parse_with_env(&yaml, &[]).unwrap_err();
+    assert!(err.to_string().contains("unknown type 'double'"), "{err}");
+}
+
+#[test]
+fn test_invalid_topic_filter_rejected() {
+    for topic in ["test/#/more", "test/temp+", "test#"] {
+        let yaml = config_with_point(&format!(
+            r#"    topic: "{topic}"
+    fields:
+      value: "$.payload"
+"#
+        ));
+        assert!(
+            parse_with_env(&yaml, &[]).is_err(),
+            "topic filter {topic} should be rejected"
+        );
     }
+}
+
+#[test]
+fn test_invalid_http_action_rejected() {
+    let yaml = r#"
+mqtt:
+  host: localhost
+  port: 1883
+influxdb:
+  host: localhost
+  token: test-token
+  org: test-org
+  bucket: test-bucket
+http:
+  destination: https://example.com/hook
+  action: get
+points:
+  - measurement: test
+    topic: test/#
+    fields:
+      value: "$.payload"
+"#;
+    let err = parse_with_env(yaml, &[]).unwrap_err();
+    assert!(err.to_string().contains("http.action"), "{err}");
+}
+
+#[test]
+fn test_invalid_http_destination_rejected() {
+    let yaml = r#"
+mqtt:
+  host: localhost
+  port: 1883
+influxdb:
+  host: localhost
+  token: test-token
+  org: test-org
+  bucket: test-bucket
+http:
+  destination: not a url
+  action: post
+points:
+  - measurement: test
+    topic: test/#
+    fields:
+      value: "$.payload"
+"#;
+    assert!(parse_with_env(yaml, &[]).is_err());
+}
+
+#[test]
+fn test_certfile_without_keyfile_rejected() {
+    let cert = NamedTempFile::new().unwrap();
+    let yaml = format!(
+        r#"
+mqtt:
+  host: localhost
+  port: 8883
+  cafile: {path}
+  certfile: {path}
+influxdb:
+  host: localhost
+  token: test-token
+  org: test-org
+  bucket: test-bucket
+points:
+  - measurement: test
+    topic: test/#
+    fields:
+      value: "$.payload"
+"#,
+        path = cert.path().display()
+    );
+    let err = parse_with_env(&yaml, &[]).unwrap_err();
+    assert!(err.to_string().contains("keyfile"), "{err}");
+}
+
+#[test]
+fn test_missing_cafile_rejected() {
+    let yaml = r#"
+mqtt:
+  host: localhost
+  port: 8883
+  cafile: /nonexistent/ca.crt
+influxdb:
+  host: localhost
+  token: test-token
+  org: test-org
+  bucket: test-bucket
+points:
+  - measurement: test
+    topic: test/#
+    fields:
+      value: "$.payload"
+"#;
+    assert!(matches!(
+        parse_with_env(yaml, &[]),
+        Err(ConfigError::FileNotFound(_))
+    ));
+}
+
+#[test]
+fn test_unknown_key_rejected() {
+    let yaml = r#"
+mqtt:
+  host: localhost
+  port: 1883
+  hostname: typo
+influxdb:
+  host: localhost
+  token: test-token
+  org: test-org
+  bucket: test-bucket
+points:
+  - measurement: test
+    topic: test/#
+    fields:
+      value: "$.payload"
+"#;
+    let err = parse_with_env(yaml, &[]).unwrap_err();
+    assert!(err.to_string().contains("hostname"), "{err}");
+}
+
+#[test]
+fn test_load_config_missing_file_names_path() {
+    let err = load_config(std::path::Path::new("/nonexistent/sinqtt.yml")).unwrap_err();
+    assert!(matches!(err, ConfigError::FileNotFound(_)));
+    assert!(err.to_string().contains("/nonexistent/sinqtt.yml"));
 }
 
 // ============================================================================

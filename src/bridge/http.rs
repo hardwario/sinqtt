@@ -1,11 +1,12 @@
 //! HTTP forwarding for webhook support.
 
+use super::influxdb::http_client;
 use crate::config::HttpConfig;
 use crate::error::SinqttError;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
-use tracing::{debug, error, warn};
+use tracing::debug;
 
 /// HTTP forwarder for sending data to webhooks.
 pub struct HttpForwarder {
@@ -52,23 +53,26 @@ impl HttpAction {
 
 impl HttpForwarder {
     /// Create a new HTTP forwarder from configuration.
-    #[must_use]
-    pub fn new(config: &HttpConfig) -> Self {
-        let action = config.action.parse().unwrap_or_else(|()| {
-            warn!(
-                "Unknown HTTP action '{}', defaulting to POST",
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the action is not `post`, `put` or `patch`
+    /// (case-insensitive), or the HTTP client cannot be created.
+    pub fn new(config: &HttpConfig) -> Result<Self, SinqttError> {
+        let action = config.action.parse().map_err(|()| {
+            SinqttError::HttpForward(format!(
+                "unsupported HTTP action '{}' (expected post, put or patch)",
                 config.action
-            );
-            HttpAction::Post
-        });
+            ))
+        })?;
 
-        Self {
-            client: Client::new(),
+        Ok(Self {
+            client: http_client()?,
             destination: config.destination.clone(),
             action,
             username: config.username.clone(),
             password: config.password.clone(),
-        }
+        })
     }
 
     /// Get the destination URL.
@@ -86,7 +90,7 @@ impl HttpForwarder {
     /// Check if authentication is configured.
     #[must_use]
     pub const fn has_auth(&self) -> bool {
-        self.username.is_some() && self.password.is_some()
+        self.username.is_some()
     }
 
     /// Forward JSON data to the configured destination.
@@ -107,47 +111,6 @@ impl HttpForwarder {
         self.handle_response(response).await
     }
 
-    /// Forward form data to the configured destination.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the HTTP request fails or the server returns an error status.
-    pub async fn forward_form(&self, data: &HashMap<String, String>) -> Result<(), SinqttError> {
-        debug!(
-            "Forwarding form data to {} via {}",
-            self.destination,
-            self.action.as_str()
-        );
-
-        let request = self.build_request();
-        let response = request.form(data).send().await?;
-
-        self.handle_response(response).await
-    }
-
-    /// Forward data with a custom content type.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the HTTP request fails or the server returns an error status.
-    pub async fn forward_raw(&self, data: String, content_type: &str) -> Result<(), SinqttError> {
-        debug!(
-            "Forwarding raw data to {} via {} ({})",
-            self.destination,
-            self.action.as_str(),
-            content_type
-        );
-
-        let request = self.build_request();
-        let response = request
-            .header("Content-Type", content_type)
-            .body(data)
-            .send()
-            .await?;
-
-        self.handle_response(response).await
-    }
-
     /// Build the base request with method and auth.
     fn build_request(&self) -> reqwest::RequestBuilder {
         let mut request = match self.action {
@@ -156,9 +119,9 @@ impl HttpForwarder {
             HttpAction::Patch => self.client.patch(&self.destination),
         };
 
-        // Add basic auth if configured
-        if let (Some(username), Some(password)) = (&self.username, &self.password) {
-            request = request.basic_auth(username, Some(password));
+        // Add basic auth if configured (the password is optional)
+        if let Some(username) = &self.username {
+            request = request.basic_auth(username, self.password.as_ref());
         }
 
         request
@@ -173,16 +136,12 @@ impl HttpForwarder {
             Ok(())
         } else {
             let body = response.text().await.unwrap_or_default();
-            error!(
-                "HTTP forward failed: {} - {} - {}",
-                self.destination, status, body
-            );
             Err(SinqttError::HttpForward(format!(
                 "HTTP {} to {} failed: {} - {}",
                 self.action.as_str(),
                 self.destination,
                 status,
-                body
+                body.trim()
             )))
         }
     }
@@ -277,7 +236,7 @@ mod tests {
     #[test]
     fn test_http_forwarder_creation_post() {
         let config = make_config("post");
-        let forwarder = HttpForwarder::new(&config);
+        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
 
         assert_eq!(forwarder.destination(), "http://example.com/webhook");
         assert_eq!(forwarder.action(), HttpAction::Post);
@@ -287,7 +246,7 @@ mod tests {
     #[test]
     fn test_http_forwarder_creation_put() {
         let config = make_config("put");
-        let forwarder = HttpForwarder::new(&config);
+        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
 
         assert_eq!(forwarder.action(), HttpAction::Put);
     }
@@ -295,7 +254,7 @@ mod tests {
     #[test]
     fn test_http_forwarder_creation_patch() {
         let config = make_config("patch");
-        let forwarder = HttpForwarder::new(&config);
+        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
 
         assert_eq!(forwarder.action(), HttpAction::Patch);
     }
@@ -303,30 +262,28 @@ mod tests {
     #[test]
     fn test_http_forwarder_case_insensitive() {
         let config = make_config("POST");
-        let forwarder = HttpForwarder::new(&config);
+        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
         assert_eq!(forwarder.action(), HttpAction::Post);
 
         let config = make_config("Put");
-        let forwarder = HttpForwarder::new(&config);
+        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
         assert_eq!(forwarder.action(), HttpAction::Put);
 
         let config = make_config("PATCH");
-        let forwarder = HttpForwarder::new(&config);
+        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
         assert_eq!(forwarder.action(), HttpAction::Patch);
     }
 
     #[test]
-    fn test_http_forwarder_unknown_action_defaults_to_post() {
+    fn test_http_forwarder_unknown_action_is_error() {
         let config = make_config("unknown");
-        let forwarder = HttpForwarder::new(&config);
-
-        assert_eq!(forwarder.action(), HttpAction::Post);
+        assert!(HttpForwarder::new(&config).is_err());
     }
 
     #[test]
     fn test_http_forwarder_with_auth() {
         let config = make_config_with_auth("post", "user", "secret");
-        let forwarder = HttpForwarder::new(&config);
+        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
 
         assert!(forwarder.has_auth());
     }

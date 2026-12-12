@@ -1,0 +1,17 @@
+# cargo-audit configuration
+# https://github.com/rustsec/rustsec/blob/main/cargo-audit/audit.toml.example
+
+[advisories]
+# rumqttc 0.25.1 (latest release, also current upstream main) pins
+# rustls-webpki 0.102.8. rumqttc only uses that crate for its `webpki::Error`
+# type; certificate verification is done by rustls 0.23, which uses its own,
+# patched rustls-webpki 0.103.x. sinqtt passes rumqttc a ready-made rustls
+# ClientConfig, so the vulnerable 0.102 verification code is never called.
+# Remove these once rumqttc depends on rustls-webpki >= 0.103.16.
+ignore = [
+    "RUSTSEC-2026-0049", # CRLs not considered authoritative by Distribution Point
+    "RUSTSEC-2026-0098", # Name constraints for URI names incorrectly accepted
+    "RUSTSEC-2026-0099", # Name constraints accepted for wildcard certificates
+    "RUSTSEC-2026-0104", # Reachable panic in CRL parsing
+    "RUSTSEC-2026-0382", # Verification may accept distrusted intermediates
+]

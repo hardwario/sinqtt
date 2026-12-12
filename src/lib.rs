@@ -1,3 +1,5 @@
+//! sinqtt - MQTT to `InfluxDB` v3 bridge with flexible JSONPath transformation.
+
 pub mod bridge;
 pub mod cli;
 pub mod config;

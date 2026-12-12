@@ -1,14 +1,17 @@
-//! sinqtt - MQTT to InfluxDB v3 bridge with flexible JSONPath transformation.
+//! sinqtt - MQTT to `InfluxDB` v3 bridge with flexible JSONPath transformation.
 
 use clap::Parser;
 use sinqtt::bridge::{
-    FieldValue, HttpContentBuilder, HttpForwarder, InfluxDBWriter, MessageProcessor, MqttHandler,
-    MqttMessage, Point,
+    BatchWriter, HttpForwarder, InfluxDBWriter, MAX_BUFFERED_LINES, MessageProcessor, MqttHandler,
+    MqttMessage, ParsedMessage, WriteBuffer,
 };
 use sinqtt::cli::Args;
 use sinqtt::config::PointConfig;
-use sinqtt::error::SinqttError;
+use sinqtt::error::{SinqttError, error_chain};
 use sinqtt::{Config, load_config};
+use std::collections::BTreeSet;
+use std::io::IsTerminal;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -16,89 +19,112 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// Delay between attempts in `--daemon` mode.
+const DAEMON_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// How long to keep processing and writing queued data after the MQTT
+/// connection has ended.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Number of received MQTT messages queued for processing.
+const QUEUE_CAPACITY: usize = 1_000;
+
 #[tokio::main]
-async fn main() -> Result<(), SinqttError> {
+async fn main() -> ExitCode {
     let args = Args::parse();
+    init_logging(args.debug);
 
-    // Configure logging
-    let filter = if args.debug {
-        EnvFilter::new("debug")
-    } else {
-        EnvFilter::new("info")
+    info!("Loading configuration from: {}", args.config.display());
+    let config = match load_config(&args.config) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("Error: {}", SinqttError::from(e));
+            return ExitCode::FAILURE;
+        }
     };
-
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-
-    // Load configuration
-    info!("Loading configuration from: {:?}", args.config);
-    let config = load_config(&args.config)?;
 
     if args.test {
         println!("Configuration file is valid.");
-        return Ok(());
+        return ExitCode::SUCCESS;
     }
 
     info!("Configuration loaded successfully");
-    info!("MQTT broker: {}:{}", config.mqtt.host, config.mqtt.port);
+    info!(
+        "MQTT broker: {}:{} (TLS: {})",
+        config.mqtt.host,
+        config.mqtt.port,
+        config.mqtt.cafile.is_some()
+    );
     info!(
         "InfluxDB: {}:{}",
         config.influxdb.host, config.influxdb.port
     );
     info!("Points configured: {}", config.points.len());
 
-    // Set up graceful shutdown
-    let cancel_token = CancellationToken::new();
-    let cancel_token_clone = cancel_token.clone();
-
-    // Spawn signal handler
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        info!("Shutdown signal received, stopping...");
-        cancel_token_clone.cancel();
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            shutdown_signal().await;
+            info!("Shutdown signal received, stopping...");
+            cancel.cancel();
+        }
     });
 
-    // Run bridge with retry logic if daemon mode
     loop {
-        match run_bridge(&config, cancel_token.clone()).await {
-            Ok(()) => break,
+        match run_bridge(&config, cancel.clone()).await {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(_) if cancel.is_cancelled() => return ExitCode::SUCCESS,
+            Err(e) if !args.daemon => {
+                eprintln!("Error: {e}");
+                return ExitCode::FAILURE;
+            }
             Err(e) => {
-                if cancel_token.is_cancelled() {
-                    info!("Shutdown requested, exiting");
-                    break;
-                }
-                if !args.daemon {
-                    return Err(e);
-                }
                 error!("Error: {e}");
-                info!("Retrying in 30 seconds...");
+                info!("Retrying in {} seconds...", DAEMON_RETRY_DELAY.as_secs());
                 tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(30)) => {}
-                    () = cancel_token.cancelled() => {
-                        info!("Shutdown requested during retry wait");
-                        break;
-                    }
+                    () = tokio::time::sleep(DAEMON_RETRY_DELAY) => {}
+                    () = cancel.cancelled() => return ExitCode::SUCCESS,
                 }
             }
         }
     }
-
-    Ok(())
 }
 
-/// Wait for shutdown signal (Ctrl+C or SIGTERM).
+/// Configure logging to stderr.
+///
+/// `RUST_LOG` takes precedence; otherwise the level is `info`, or `debug` for
+/// sinqtt itself with `--debug`.
+fn init_logging(debug: bool) {
+    let default_filter = if debug { "info,sinqtt=debug" } else { "info" };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
+}
+
+/// Wait for a shutdown signal (Ctrl+C, or SIGTERM on Unix).
 async fn shutdown_signal() {
     let ctrl_c = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to install Ctrl+C handler");
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            error!("Cannot listen for Ctrl+C: {e}");
+            std::future::pending::<()>().await;
+        }
     };
 
     #[cfg(unix)]
     let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(e) => {
+                error!("Cannot listen for SIGTERM: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
     };
 
     #[cfg(not(unix))]
@@ -110,228 +136,142 @@ async fn shutdown_signal() {
     }
 }
 
-async fn run_bridge(config: &Config, cancel_token: CancellationToken) -> Result<(), SinqttError> {
-    // Collect unique topics from all point configurations (sorted for determinism)
-    let mut topics: Vec<String> = config
+/// Connect to MQTT and process messages until cancelled or the connection fails.
+async fn run_bridge(config: &Config, cancel: CancellationToken) -> Result<(), SinqttError> {
+    // Unique topic filters, sorted for deterministic subscription order.
+    let topics: Vec<String> = config
         .points
         .iter()
         .map(|p| p.topic.clone())
-        .collect::<std::collections::HashSet<_>>()
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    topics.sort();
-
     info!("Subscribing to {} unique topics", topics.len());
 
-    // Create MQTT handler
-    let mqtt_handler = MqttHandler::new(&config.mqtt, topics)?;
+    let mqtt = MqttHandler::new(&config.mqtt, topics)?;
+    let buffer = Arc::new(WriteBuffer::new(MAX_BUFFERED_LINES));
+    let writer = BatchWriter::new(InfluxDBWriter::new(&config.influxdb)?, Arc::clone(&buffer));
+    let pipeline = Pipeline::new(config, Arc::clone(&buffer))?;
 
-    // Create InfluxDB writer
-    let influxdb_writer = Arc::new(InfluxDBWriter::new(&config.influxdb)?);
-
-    // Create HTTP forwarder if configured
-    let http_forwarder = config
-        .http
-        .as_ref()
-        .map(|h| Arc::new(HttpForwarder::new(h)));
-    if http_forwarder.is_some() {
-        info!("HTTP forwarding enabled");
-    }
-
-    // Create message processor
-    let processor = Arc::new(MessageProcessor::new(config.base64decode.clone()));
-
-    // Clone config points for the processing task
-    let points = Arc::new(config.points.clone());
-
-    // Create channel for MQTT messages
-    let (tx, mut rx) = mpsc::channel::<MqttMessage>(100);
-
-    // Spawn message processing task
-    let processor_clone = processor.clone();
-    let influxdb_clone = influxdb_writer.clone();
-    let http_clone = http_forwarder.clone();
-    let points_clone = points.clone();
-    let cancel_token_process = cancel_token.clone();
-
-    let process_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                msg = rx.recv() => {
-                    match msg {
-                        Some(msg) => {
-                            process_message(
-                                &msg,
-                                &points_clone,
-                                &processor_clone,
-                                &influxdb_clone,
-                                http_clone.as_ref().map(std::convert::AsRef::as_ref),
-                            )
-                            .await;
-                        }
-                        None => break,
-                    }
-                }
-                () = cancel_token_process.cancelled() => {
-                    debug!("Message processor shutting down");
-                    break;
-                }
-            }
+    let (tx, mut rx) = mpsc::channel::<MqttMessage>(QUEUE_CAPACITY);
+    let processing = tokio::spawn(async move {
+        // Runs until the MQTT handler drops the sender, then drains the queue.
+        while let Some(msg) = rx.recv().await {
+            pipeline.process_message(&msg).await;
         }
     });
+    let writing = tokio::spawn(writer.run(cancel.clone()));
+    let abort_processing = processing.abort_handle();
+    let abort_writing = writing.abort_handle();
 
     info!("Bridge started, waiting for messages...");
+    let result = mqtt.run(tx, cancel).await;
 
-    // Run MQTT handler with cancellation support
-    let mqtt_result = tokio::select! {
-        result = mqtt_handler.run(tx) => result,
-        () = cancel_token.cancelled() => {
-            info!("MQTT handler shutting down");
-            Ok(())
+    let drain = async {
+        if let Err(e) = processing.await {
+            error!("Message processor failed: {e}");
+        }
+        buffer.close();
+        if let Err(e) = writing.await {
+            error!("InfluxDB writer failed: {e}");
         }
     };
+    if tokio::time::timeout(DRAIN_TIMEOUT, drain).await.is_err() {
+        abort_processing.abort();
+        abort_writing.abort();
+        warn!(
+            "Timed out after {} s; {} queued points were not written",
+            DRAIN_TIMEOUT.as_secs(),
+            buffer.len()
+        );
+    }
 
-    // Wait for processor to finish
-    let _ = process_task.await;
-
-    mqtt_result
+    result
 }
 
-async fn process_message(
-    msg: &MqttMessage,
-    points: &[PointConfig],
-    processor: &MessageProcessor,
-    influxdb_writer: &InfluxDBWriter,
-    http_forwarder: Option<&HttpForwarder>,
-) {
-    debug!("Processing message on topic: {}", msg.topic);
+/// Turns MQTT messages into `InfluxDB` writes and HTTP forwards.
+struct Pipeline {
+    processor: MessageProcessor,
+    buffer: Arc<WriteBuffer>,
+    default_bucket: String,
+    http: Option<HttpForwarder>,
+    points: Vec<PointConfig>,
+}
 
-    // Parse message once
-    let parsed = match processor.parse_message(&msg.topic, &msg.payload, msg.qos) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            warn!("Failed to parse message: {}", e);
+impl Pipeline {
+    fn new(config: &Config, buffer: Arc<WriteBuffer>) -> Result<Self, SinqttError> {
+        let http = config.http.as_ref().map(HttpForwarder::new).transpose()?;
+        if http.is_some() {
+            info!("HTTP forwarding enabled");
+        }
+        Ok(Self {
+            processor: MessageProcessor::new(config.base64decode.clone()),
+            buffer,
+            default_bucket: config.influxdb.bucket.clone(),
+            http,
+            points: config.points.clone(),
+        })
+    }
+
+    async fn process_message(&self, msg: &MqttMessage) {
+        debug!("Processing message on topic: {}", msg.topic);
+
+        let matching: Vec<&PointConfig> = self
+            .points
+            .iter()
+            .filter(|point| self.processor.topic_matches(&point.topic, &msg.topic))
+            .filter(|point| match &point.schedule {
+                Some(schedule) if !self.processor.schedule_matches(schedule) => {
+                    debug!("Skipping {} due to schedule {}", msg.topic, schedule);
+                    false
+                }
+                _ => true,
+            })
+            .collect();
+        if matching.is_empty() {
             return;
         }
-    };
 
-    // Check each point configuration
-    for point_config in points {
-        // Check if topic matches
-        if !processor.topic_matches(&point_config.topic, &msg.topic) {
-            continue;
-        }
-
-        // Check schedule if configured
-        if let Some(schedule) = &point_config.schedule
-            && !processor.schedule_matches(schedule)
+        let parsed = match self
+            .processor
+            .parse_message(&msg.topic, &msg.payload, msg.qos)
         {
-            debug!("Skipping {} due to schedule {}", msg.topic, schedule);
-            continue;
-        }
+            Ok(parsed) => parsed,
+            Err(e) => {
+                warn!("Failed to parse message on {}: {}", msg.topic, e);
+                return;
+            }
+        };
 
-        // Process this point
-        if let Err(e) = process_point(
-            point_config,
-            &parsed,
-            processor,
-            influxdb_writer,
-            http_forwarder,
-        )
-        .await
+        for point_config in matching {
+            self.process_point(point_config, &parsed, msg.received_at)
+                .await;
+        }
+    }
+
+    async fn process_point(
+        &self,
+        point_config: &PointConfig,
+        parsed: &ParsedMessage,
+        received_at: jiff::Timestamp,
+    ) {
+        let Some(point) = self.processor.build_point(point_config, parsed) else {
+            return;
+        };
+        let line = point.timestamp_from(received_at).to_line_protocol();
+        debug!("Queued for InfluxDB: {line}");
+        let bucket = point_config
+            .bucket
+            .as_deref()
+            .unwrap_or(&self.default_bucket);
+        self.buffer.push(bucket, line);
+
+        // HTTP forwarding does not wait for, or depend on, the InfluxDB write.
+        if let Some(forwarder) = &self.http
+            && let Some(content) = self.processor.build_http_content(point_config, parsed)
+            && let Err(e) = forwarder.forward_json(&content).await
         {
-            error!(
-                "Failed to process point {}: {}",
-                point_config.measurement, e
-            );
+            warn!("HTTP forward failed: {}", error_chain(&e));
         }
     }
-}
-
-async fn process_point(
-    point_config: &PointConfig,
-    parsed: &sinqtt::bridge::ParsedMessage,
-    processor: &MessageProcessor,
-    influxdb_writer: &InfluxDBWriter,
-    http_forwarder: Option<&HttpForwarder>,
-) -> Result<(), SinqttError> {
-    // Get measurement name
-    let measurement = match processor.get_value(&point_config.measurement, parsed) {
-        Some(serde_json::Value::String(s)) => s,
-        Some(v) => v.to_string().trim_matches('"').to_string(),
-        None => {
-            warn!(
-                "Could not determine measurement name for {}",
-                point_config.measurement
-            );
-            return Ok(());
-        }
-    };
-
-    // Build InfluxDB point
-    let mut point = Point::new(&measurement);
-
-    // Add tags
-    for (tag_name, tag_spec) in &point_config.tags {
-        if let Some(value) = processor.get_value(tag_spec, parsed) {
-            let tag_value = match value {
-                serde_json::Value::String(s) => s,
-                v => v.to_string().trim_matches('"').to_string(),
-            };
-            if !tag_value.is_empty() {
-                point.add_tag(tag_name, &tag_value);
-            }
-        }
-    }
-
-    // Add fields
-    let mut fields_added = 0;
-    for (field_name, field_spec) in &point_config.fields {
-        if let Some(value) = processor.extract_field(field_spec, parsed)
-            && let Some(field_value) = FieldValue::from_json(&value)
-        {
-            point.add_field(field_name, field_value);
-            fields_added += 1;
-        }
-    }
-
-    if fields_added == 0 {
-        warn!("No fields to write for measurement: {}", measurement);
-        return Ok(());
-    }
-
-    // Add timestamp (current time in nanoseconds)
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| {
-            // Safe conversion: i64 can hold nanoseconds until year ~2262
-            i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
-        })
-        .unwrap_or(0);
-    let point = point.timestamp(timestamp);
-
-    // Write to InfluxDB
-    let bucket = point_config.bucket.as_deref();
-    influxdb_writer.write_point(&point, bucket).await?;
-    debug!("Wrote point to InfluxDB: {}", measurement);
-
-    // HTTP forwarding if configured
-    if let Some(forwarder) = http_forwarder
-        && !point_config.httpcontent.is_empty()
-    {
-        let mut content = HttpContentBuilder::new();
-        for (key, spec) in &point_config.httpcontent {
-            if let Some(value) = processor.get_value(spec, parsed) {
-                content.add_from_json(key, &value);
-            }
-        }
-        if !content.is_empty() {
-            let json_content = content.build_json();
-            if let Err(e) = forwarder.forward_json(&json_content).await {
-                warn!("HTTP forward failed: {}", e);
-            }
-        }
-    }
-
-    Ok(())
 }

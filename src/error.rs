@@ -2,6 +2,25 @@
 
 use thiserror::Error;
 
+/// Format an error followed by its sources, such as
+/// `error sending request: client error (Connect): Connection refused`.
+///
+/// A source whose text the message already contains is skipped.
+#[must_use]
+pub fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+    message
+}
+
 /// Top-level error type for sinqtt.
 #[derive(Error, Debug)]
 pub enum SinqttError {
@@ -11,11 +30,23 @@ pub enum SinqttError {
     #[error("MQTT error: {0}")]
     Mqtt(#[from] rumqttc::ClientError),
 
-    #[error("Connection error: {0}")]
+    #[error("MQTT connection error: {0}")]
     Connection(Box<rumqttc::ConnectionError>),
+
+    #[error("TLS error: {0}")]
+    Tls(String),
 
     #[error("InfluxDB error: {0}")]
     InfluxDb(String),
+
+    /// `InfluxDB` could not be reached or is temporarily unavailable; worth retrying.
+    #[error("InfluxDB unavailable: {0}")]
+    InfluxDbUnavailable(String),
+
+    /// `InfluxDB` rejected the data itself (HTTP 400 or 422), for example a
+    /// field type conflict.
+    #[error("InfluxDB rejected data: {0}")]
+    InfluxDbRejected(String),
 
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
@@ -40,7 +71,10 @@ impl From<rumqttc::ConnectionError> for SinqttError {
 #[derive(Error, Debug)]
 pub enum ConfigError {
     #[error("YAML parse error: {0}")]
-    YamlParse(#[from] serde_yaml::Error),
+    YamlParse(String),
+
+    #[error("Invalid configuration: {0}")]
+    Schema(#[from] serde_json::Error),
 
     #[error("Environment variable '{0}' is not set")]
     MissingEnvVar(String),
@@ -51,6 +85,9 @@ pub enum ConfigError {
     #[error("Invalid JSONPath: {0}")]
     InvalidJsonPath(String),
 
+    #[error("Invalid expression: {0}")]
+    InvalidExpression(String),
+
     #[error("Validation error: {0}")]
     Validation(String),
 
@@ -59,6 +96,12 @@ pub enum ConfigError {
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<serde_saphyr::Error> for ConfigError {
+    fn from(err: serde_saphyr::Error) -> Self {
+        ConfigError::YamlParse(err.to_string())
+    }
 }
 
 /// Expression parsing and evaluation errors.
@@ -72,4 +115,29 @@ pub enum ExpressionError {
 
     #[error("Missing variable: {0}")]
     MissingVariable(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Error)]
+    #[error("outer")]
+    struct Outer(#[source] Inner);
+
+    #[derive(Debug, Error)]
+    #[error("inner")]
+    struct Inner;
+
+    #[test]
+    fn test_error_chain_appends_sources() {
+        assert_eq!(error_chain(&Outer(Inner)), "outer: inner");
+    }
+
+    #[test]
+    fn test_error_chain_skips_repeated_text() {
+        let error = SinqttError::Expression(ExpressionError::Evaluation("division".into()));
+        let text = error_chain(&error);
+        assert_eq!(text, error.to_string());
+    }
 }
