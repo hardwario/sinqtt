@@ -36,7 +36,7 @@ chester,id=garage fahrenheit=39.65,temperature=4.25,voltage=3.61
 
   | | sinqtt 1.2.0 | Telegraf 1.40.4 |
   |---|---:|---:|
-  | CPU time per message | 53 µs | 99 µs |
+  | CPU time per message | 53 µs | 97 µs |
   | Memory when idle | 10 MiB | 137 MiB |
   | Peak memory at 1000 messages/s | 11 MiB | 163 MiB |
   | Binary size | 4.8 MB | 315 MB |
