@@ -24,7 +24,8 @@ Data flow: MQTT event loop (`bridge/mqtt.rs`) → channel → processing task (`
 | `src/config/loader.rs` | YAML loading and `${VAR}` / `${VAR:default}` expansion |
 | `src/config/validation.rs` | All configuration checks (also run by `--test`), cron parsing |
 | `src/bridge/mqtt.rs` | MQTT connection, TLS, reconnection, unique receive timestamps |
-| `src/bridge/processor.rs` | Payload parsing, JSONPath, type conversion, topic and schedule matching, building points |
+| `src/bridge/processor.rs` | Payload parsing, type conversion, topic and schedule matching, `CompiledPoint` (building points) |
+| `src/bridge/spec.rs` | Value specs (literal, JSONPath, expression) parsed once; simple JSONPaths read directly |
 | `src/bridge/influxdb.rs` | Points, line protocol escaping, v3/v2 write API, error classification |
 | `src/bridge/batch.rs` | Write buffer, batching, retries, splitting rejected v2 batches |
 | `src/bridge/http.rs` | HTTP forwarding |
@@ -58,6 +59,8 @@ builds for `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`
 - `unsafe` code is forbidden by a lint.
 - Log with `tracing`. Logs go to stderr. Format errors that have sources with
   `error_chain(&e)`, so that the root cause, such as "Connection refused", is included.
+- Never parse a JSONPath, an expression or a schedule for each message: `CompiledPoint`
+  parses them once when the bridge starts. Parsing per message tripled the CPU time.
 - Never make the MQTT event loop or the processing task wait for InfluxDB. Processing pushes
   lines into `WriteBuffer`, and `BatchWriter` writes them in the background.
 - New configuration options need validation in `config/validation.rs`, tests in

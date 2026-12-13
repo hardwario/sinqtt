@@ -2,11 +2,11 @@
 
 use super::http::HttpContentBuilder;
 use super::influxdb::{FieldValue, Point};
+use super::spec::{CompiledPath, ValueSpec, as_f64};
 use crate::config::{Base64DecodeConfig, FieldSpec, PointConfig, parse_cron_schedule};
 use crate::error::SinqttError;
-use crate::expr::Expression;
 use base64::Engine;
-use jsonpath_rust::JsonPath;
+use croner::Cron;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tracing::{debug, warn};
@@ -67,14 +67,18 @@ pub struct Base64Decoded {
 
 /// Message processor for transforming MQTT messages.
 pub struct MessageProcessor {
-    base64_config: Option<Base64DecodeConfig>,
+    base64: Option<(Base64DecodeConfig, CompiledPath)>,
 }
 
 impl MessageProcessor {
     /// Create a new message processor.
     #[must_use]
     pub fn new(base64_config: Option<Base64DecodeConfig>) -> Self {
-        Self { base64_config }
+        let base64 = base64_config.map(|config| {
+            let source = CompiledPath::parse(&config.source);
+            (config, source)
+        });
+        Self { base64 }
     }
 
     /// Parse an MQTT message into a structured format.
@@ -110,8 +114,8 @@ impl MessageProcessor {
         });
 
         let mut base64decoded = None;
-        if let Some(config) = &self.base64_config
-            && let Some(decoded) = decode_base64(&object, config)
+        if let Some((config, source)) = &self.base64
+            && let Some(decoded) = decode_base64(&object, config, source)
         {
             object["base64decoded"] = json!({
                 config.target.as_str(): {
@@ -142,21 +146,12 @@ impl MessageProcessor {
     /// - Expression mode (starts with `=`): Evaluate mathematical expression
     /// - JSONPath mode (contains `$.`): Extract using JSONPath
     /// - Literal mode: Return the spec string as-is
+    ///
+    /// The spec is parsed on every call; the bridge uses [`CompiledPoint`],
+    /// which parses its specs once.
     #[must_use]
     pub fn get_value(&self, spec: &str, msg: &ParsedMessage) -> Option<Value> {
-        if spec.is_empty() {
-            return None;
-        }
-
-        if spec.starts_with('=') {
-            return evaluate_expression_spec(spec, &msg.object);
-        }
-
-        if spec.contains("$.") {
-            return extract_jsonpath(spec, &msg.object);
-        }
-
-        Some(Value::String(spec.to_string()))
+        ValueSpec::parse(spec).evaluate(&msg.object)
     }
 
     /// Convert a value to the specified type.
@@ -165,52 +160,13 @@ impl MessageProcessor {
     /// `booltoint`. Returns `None` if the value cannot be converted.
     #[must_use]
     pub fn convert_type(&self, value: &Value, type_name: &str) -> Option<Value> {
-        match type_name {
-            "float" => as_f64(value).map(Value::from),
-            "int" => match value {
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        Some(Value::from(i))
-                    } else if let Some(u) = n.as_u64() {
-                        Some(Value::from(u))
-                    } else {
-                        n.as_f64().and_then(f64_to_i64).map(Value::from)
-                    }
-                }
-                Value::String(s) => s.trim().parse::<i64>().ok().map(Value::from),
-                Value::Bool(b) => Some(Value::from(i64::from(*b))),
-                _ => None,
-            },
-            "str" | "string" => match value {
-                Value::String(s) => Some(Value::String(s.clone())),
-                Value::Null => None,
-                other => Some(Value::String(other.to_string())),
-            },
-            "bool" => as_bool(value).map(Value::Bool),
-            "booltoint" => as_bool(value).map(|b| Value::from(i64::from(b))),
-            _ => None,
-        }
+        convert_type(value, type_name)
     }
 
     /// Extract field value according to field specification.
     #[must_use]
     pub fn extract_field(&self, spec: &FieldSpec, msg: &ParsedMessage) -> Option<Value> {
-        match spec {
-            FieldSpec::Simple(s) => self.get_value(s, msg),
-            FieldSpec::Typed(config) => {
-                let value = self.get_value(&config.value, msg)?;
-                match &config.field_type {
-                    Some(type_name) => {
-                        let converted = self.convert_type(&value, type_name);
-                        if converted.is_none() {
-                            debug!("Cannot convert {value} to type '{type_name}'");
-                        }
-                        converted
-                    }
-                    None => Some(value),
-                }
-            }
-        }
+        CompiledField::new(String::new(), spec).extract(msg)
     }
 
     /// Build the `InfluxDB` point for a point configuration.
@@ -219,54 +175,7 @@ impl MessageProcessor {
     /// determined or no field has a value. The timestamp is left unset.
     #[must_use]
     pub fn build_point(&self, config: &PointConfig, msg: &ParsedMessage) -> Option<Point> {
-        let Some(measurement) = self
-            .get_value(&config.measurement, msg)
-            .as_ref()
-            .and_then(value_to_string)
-            .filter(|m| !m.is_empty())
-        else {
-            warn!(
-                "Could not determine measurement name from '{}'",
-                config.measurement
-            );
-            return None;
-        };
-
-        let mut point = Point::new(measurement);
-
-        for (name, spec) in &config.tags {
-            if let Some(value) = self
-                .get_value(spec, msg)
-                .as_ref()
-                .and_then(value_to_string)
-                .filter(|v| !v.is_empty())
-            {
-                point.add_tag(name, value);
-            }
-        }
-
-        for (name, spec) in &config.fields {
-            match self
-                .extract_field(spec, msg)
-                .as_ref()
-                .and_then(FieldValue::from_json)
-            {
-                Some(value) => {
-                    point.add_field(name, value);
-                }
-                None => debug!(
-                    "No value for field '{name}' of measurement '{}'",
-                    point.measurement
-                ),
-            }
-        }
-
-        if !point.has_fields() {
-            warn!("No fields to write for measurement: {}", point.measurement);
-            return None;
-        }
-
-        Some(point)
+        CompiledPoint::new(config.clone()).build(msg)
     }
 
     /// Build the HTTP forwarding body (`httpcontent`) for a point configuration.
@@ -274,13 +183,7 @@ impl MessageProcessor {
     /// Returns `None` if no `httpcontent` value could be extracted.
     #[must_use]
     pub fn build_http_content(&self, config: &PointConfig, msg: &ParsedMessage) -> Option<Value> {
-        let mut content = HttpContentBuilder::new();
-        for (key, spec) in &config.httpcontent {
-            if let Some(value) = self.get_value(spec, msg).filter(|v| !v.is_null()) {
-                content.add_from_json(key, &value);
-            }
-        }
-        (!content.is_empty()).then(|| content.build_json())
+        CompiledPoint::new(config.clone()).build_http_content(msg)
     }
 
     /// Check if a topic matches a subscription filter (`+` and `#` wildcards).
@@ -289,22 +192,7 @@ impl MessageProcessor {
     /// wildcard in the first level, as required by the MQTT specification.
     #[must_use]
     pub fn topic_matches(&self, pattern: &str, topic: &str) -> bool {
-        if topic.starts_with('$') && (pattern.starts_with('+') || pattern.starts_with('#')) {
-            return false;
-        }
-
-        let mut filter_levels = pattern.split('/');
-        let mut topic_levels = topic.split('/');
-        loop {
-            match (filter_levels.next(), topic_levels.next()) {
-                // Multi-level wildcard matches the parent level and everything below.
-                (Some("#"), _) => return true,
-                (Some("+"), Some(_)) => {}
-                (Some(f), Some(t)) if f == t => {}
-                (None, None) => return true,
-                _ => return false,
-            }
-        }
+        topic_matches(pattern, topic)
     }
 
     /// Check if a cron schedule matches the current minute in local time.
@@ -320,27 +208,261 @@ impl MessageProcessor {
     /// Check if a cron schedule fires within the minute of the given wall-clock time.
     #[must_use]
     pub fn schedule_matches_at(&self, schedule: &str, time: jiff::civil::DateTime) -> bool {
-        let Ok(cron) = parse_cron_schedule(schedule) else {
-            return false;
+        parse_cron_schedule(schedule).is_ok_and(|cron| fires_within_minute(&cron, time))
+    }
+}
+
+/// A point configuration with its specs and schedule parsed once.
+///
+/// The bridge makes one for each configured point when it starts, so that no
+/// JSONPath, expression or schedule is parsed again for each message.
+#[derive(Debug, Clone)]
+pub struct CompiledPoint {
+    config: PointConfig,
+    measurement: ValueSpec,
+    tags: Vec<(String, ValueSpec)>,
+    fields: Vec<CompiledField>,
+    httpcontent: Vec<(String, ValueSpec)>,
+    schedule: Schedule,
+}
+
+#[derive(Debug, Clone)]
+enum Schedule {
+    /// No schedule: every message is written.
+    Always,
+    Cron(Box<Cron>),
+    /// A schedule that cannot be parsed matches nothing. Configuration
+    /// validation rejects these.
+    Never,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledField {
+    name: String,
+    value: ValueSpec,
+    field_type: Option<String>,
+}
+
+impl CompiledField {
+    fn new(name: String, spec: &FieldSpec) -> Self {
+        let field_type = match spec {
+            FieldSpec::Simple(_) => None,
+            FieldSpec::Typed(config) => config.field_type.clone(),
         };
-        let Ok(minute_start) = time.with().second(0).subsec_nanosecond(0).build() else {
-            return false;
+        Self {
+            name,
+            value: ValueSpec::parse(spec.value()),
+            field_type,
+        }
+    }
+
+    fn extract(&self, msg: &ParsedMessage) -> Option<Value> {
+        let value = self.value.evaluate(&msg.object)?;
+        let Some(type_name) = &self.field_type else {
+            return Some(value);
+        };
+        let converted = convert_type(&value, type_name);
+        if converted.is_none() {
+            debug!("Cannot convert {value} to type '{type_name}'");
+        }
+        converted
+    }
+}
+
+impl CompiledPoint {
+    /// Parse the specs and the schedule of a point configuration.
+    #[must_use]
+    pub fn new(config: PointConfig) -> Self {
+        let measurement = ValueSpec::parse(&config.measurement);
+        let tags = config
+            .tags
+            .iter()
+            .map(|(name, spec)| (name.clone(), ValueSpec::parse(spec)))
+            .collect();
+        let fields = config
+            .fields
+            .iter()
+            .map(|(name, spec)| CompiledField::new(name.clone(), spec))
+            .collect();
+        let httpcontent = config
+            .httpcontent
+            .iter()
+            .map(|(key, spec)| (key.clone(), ValueSpec::parse(spec)))
+            .collect();
+        let schedule = match config.schedule.as_deref() {
+            None => Schedule::Always,
+            Some(schedule) => parse_cron_schedule(schedule)
+                .map_or(Schedule::Never, |cron| Schedule::Cron(Box::new(cron))),
+        };
+        Self {
+            config,
+            measurement,
+            tags,
+            fields,
+            httpcontent,
+            schedule,
+        }
+    }
+
+    /// The point configuration.
+    #[must_use]
+    pub fn config(&self) -> &PointConfig {
+        &self.config
+    }
+
+    /// Whether the point has no schedule, or its schedule matches the current
+    /// minute in local time (see [`MessageProcessor::schedule_matches`]).
+    #[must_use]
+    pub fn schedule_matches(&self) -> bool {
+        match &self.schedule {
+            Schedule::Always => true,
+            Schedule::Never => false,
+            Schedule::Cron(cron) => {
+                fires_within_minute(cron, jiff::ZonedDateTime::now().datetime())
+            }
+        }
+    }
+
+    /// Build the `InfluxDB` point for a message.
+    ///
+    /// Returns `None` (and logs why) if the measurement name cannot be
+    /// determined or no field has a value. The timestamp is left unset.
+    #[must_use]
+    pub fn build(&self, msg: &ParsedMessage) -> Option<Point> {
+        let Some(measurement) = self
+            .measurement
+            .evaluate(&msg.object)
+            .as_ref()
+            .and_then(value_to_string)
+            .filter(|m| !m.is_empty())
+        else {
+            warn!(
+                "Could not determine measurement name from '{}'",
+                self.config.measurement
+            );
+            return None;
         };
 
-        // The schedule matches if its next occurrence (inclusive) falls within
-        // the same minute. This also handles 6-field schedules with seconds.
-        cron.find_next_occurrence(&minute_start, true)
-            .is_ok_and(|next| {
-                next.date() == minute_start.date()
-                    && next.hour() == minute_start.hour()
-                    && next.minute() == minute_start.minute()
-            })
+        let mut point = Point::new(measurement);
+
+        for (name, spec) in &self.tags {
+            if let Some(value) = spec
+                .evaluate(&msg.object)
+                .as_ref()
+                .and_then(value_to_string)
+                .filter(|v| !v.is_empty())
+            {
+                point.add_tag(name, value);
+            }
+        }
+
+        for field in &self.fields {
+            match field.extract(msg).as_ref().and_then(FieldValue::from_json) {
+                Some(value) => {
+                    point.add_field(&field.name, value);
+                }
+                None => debug!(
+                    "No value for field '{}' of measurement '{}'",
+                    field.name, point.measurement
+                ),
+            }
+        }
+
+        if !point.has_fields() {
+            warn!("No fields to write for measurement: {}", point.measurement);
+            return None;
+        }
+
+        Some(point)
+    }
+
+    /// Build the HTTP forwarding body (`httpcontent`) for a message.
+    ///
+    /// Returns `None` if no `httpcontent` value could be extracted.
+    #[must_use]
+    pub fn build_http_content(&self, msg: &ParsedMessage) -> Option<Value> {
+        let mut content = HttpContentBuilder::new();
+        for (key, spec) in &self.httpcontent {
+            if let Some(value) = spec.evaluate(&msg.object).filter(|v| !v.is_null()) {
+                content.add_from_json(key, &value);
+            }
+        }
+        (!content.is_empty()).then(|| content.build_json())
+    }
+}
+
+/// Check if a topic matches a subscription filter (`+` and `#` wildcards).
+fn topic_matches(pattern: &str, topic: &str) -> bool {
+    if topic.starts_with('$') && (pattern.starts_with('+') || pattern.starts_with('#')) {
+        return false;
+    }
+
+    let mut filter_levels = pattern.split('/');
+    let mut topic_levels = topic.split('/');
+    loop {
+        match (filter_levels.next(), topic_levels.next()) {
+            // Multi-level wildcard matches the parent level and everything below.
+            (Some("#"), _) => return true,
+            (Some("+"), Some(_)) => {}
+            (Some(f), Some(t)) if f == t => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a schedule fires within the minute of the given wall-clock time.
+fn fires_within_minute(cron: &Cron, time: jiff::civil::DateTime) -> bool {
+    let Ok(minute_start) = time.with().second(0).subsec_nanosecond(0).build() else {
+        return false;
+    };
+
+    // The schedule matches if its next occurrence (inclusive) falls within
+    // the same minute. This also handles 6-field schedules with seconds.
+    cron.find_next_occurrence(&minute_start, true)
+        .is_ok_and(|next| {
+            next.date() == minute_start.date()
+                && next.hour() == minute_start.hour()
+                && next.minute() == minute_start.minute()
+        })
+}
+
+/// Convert a value to the named field type, or `None` if it cannot be converted.
+fn convert_type(value: &Value, type_name: &str) -> Option<Value> {
+    match type_name {
+        "float" => as_f64(value).map(Value::from),
+        "int" => match value {
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Some(Value::from(i))
+                } else if let Some(u) = n.as_u64() {
+                    Some(Value::from(u))
+                } else {
+                    n.as_f64().and_then(f64_to_i64).map(Value::from)
+                }
+            }
+            Value::String(s) => s.trim().parse::<i64>().ok().map(Value::from),
+            Value::Bool(b) => Some(Value::from(i64::from(*b))),
+            _ => None,
+        },
+        "str" | "string" => match value {
+            Value::String(s) => Some(Value::String(s.clone())),
+            Value::Null => None,
+            other => Some(Value::String(other.to_string())),
+        },
+        "bool" => as_bool(value).map(Value::Bool),
+        "booltoint" => as_bool(value).map(|b| Value::from(i64::from(b))),
+        _ => None,
     }
 }
 
 /// Decode base64 content from the message object.
-fn decode_base64(object: &Value, config: &Base64DecodeConfig) -> Option<Base64Decoded> {
-    let Some(value) = extract_jsonpath(&config.source, object) else {
+fn decode_base64(
+    object: &Value,
+    config: &Base64DecodeConfig,
+    source: &CompiledPath,
+) -> Option<Base64Decoded> {
+    let Some(value) = source.first(object) else {
         debug!("Base64 source {} not found in message", config.source);
         return None;
     };
@@ -357,46 +479,6 @@ fn decode_base64(object: &Value, config: &Base64DecodeConfig) -> Option<Base64De
             warn!("Base64 decode of {} failed: {e}", config.source);
             None
         }
-    }
-}
-
-/// Evaluate an expression specification.
-fn evaluate_expression_spec(spec: &str, object: &Value) -> Option<Value> {
-    let expression = match Expression::parse(spec) {
-        Ok(expression) => expression,
-        Err(e) => {
-            warn!("{e}");
-            return None;
-        }
-    };
-
-    match expression.evaluate(|path| extract_jsonpath(path, object).as_ref().and_then(as_f64)) {
-        Ok(result) => Some(Value::from(result)),
-        Err(e) => {
-            debug!("Expression '{}' not evaluated: {e}", expression.source());
-            None
-        }
-    }
-}
-
-/// Extract the first value matching a JSONPath.
-fn extract_jsonpath(path: &str, value: &Value) -> Option<Value> {
-    match value.query(path) {
-        Ok(results) => results.into_iter().next().cloned(),
-        Err(e) => {
-            debug!("JSONPath {path} failed: {e}");
-            None
-        }
-    }
-}
-
-/// Numeric view of a JSON value: numbers, numeric strings and booleans.
-fn as_f64(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
-        Value::Bool(b) => Some(f64::from(u8::from(*b))),
-        _ => None,
     }
 }
 
@@ -575,6 +657,75 @@ mod tests {
             point.map(|p| p.to_line_protocol()).as_deref(),
             Some("m,id=1 v=1i")
         );
+    }
+
+    fn point_config(value: Value) -> PointConfig {
+        match serde_json::from_value(value) {
+            Ok(config) => config,
+            Err(e) => panic!("invalid test config: {e}"),
+        }
+    }
+
+    #[test]
+    fn test_compiled_point_builds_point_and_http_content() {
+        let config = point_config(json!({
+            "measurement": "$.topic[0]",
+            "topic": "chester/+/data",
+            "fields": {
+                "voltage": "$.payload.battery.voltage",
+                "rssi": {"value": "$.payload.rssi", "type": "float"},
+                "fahrenheit": "= 32 + $.payload.thermometer.temperature * 9 / 5",
+                "missing": "$.payload.nothing"
+            },
+            "tags": {"id": "$.topic[1]", "kind": "sensor"},
+            "httpcontent": {"t": "$.payload.thermometer.temperature"}
+        }));
+        let compiled = CompiledPoint::new(config.clone());
+        let msg = parse(
+            "chester/dev-1/data",
+            br#"{"battery": {"voltage": 3.6}, "thermometer": {"temperature": 20}, "rssi": -80}"#,
+        );
+
+        let line = compiled.build(&msg).map(|p| p.to_line_protocol());
+        assert_eq!(
+            line.as_deref().map(|l| l.split(' ').next()),
+            Some(Some("chester,id=dev-1,kind=sensor"))
+        );
+        let point = compiled.build(&msg).expect("point");
+        assert_eq!(point.fields.get("voltage"), Some(&FieldValue::Float(3.6)));
+        assert_eq!(point.fields.get("rssi"), Some(&FieldValue::Float(-80.0)));
+        assert_eq!(
+            point.fields.get("fahrenheit"),
+            Some(&FieldValue::Float(68.0))
+        );
+        assert_eq!(point.fields.len(), 3);
+        assert_eq!(compiled.build_http_content(&msg), Some(json!({"t": "20"})));
+
+        // The string-based API gives the same result.
+        let processor = MessageProcessor::new(None);
+        assert_eq!(
+            processor
+                .build_point(&config, &msg)
+                .map(|p| p.to_line_protocol()),
+            line
+        );
+    }
+
+    #[test]
+    fn test_compiled_point_schedule() {
+        let mut config = point_config(json!({
+            "measurement": "m",
+            "topic": "t",
+            "fields": {"v": "$.payload"}
+        }));
+        assert!(CompiledPoint::new(config.clone()).schedule_matches());
+
+        config.schedule = Some("* * * * *".to_string());
+        assert!(CompiledPoint::new(config.clone()).schedule_matches());
+
+        // Validation rejects invalid schedules; a point with one is never written.
+        config.schedule = Some("not a schedule".to_string());
+        assert!(!CompiledPoint::new(config).schedule_matches());
     }
 
     #[test]

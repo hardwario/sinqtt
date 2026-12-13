@@ -7,11 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Less than half the CPU time per message**, and a quarter of the instructions.
+  JSONPaths, expressions and schedules are parsed once when the bridge starts instead of
+  for every message, and simple paths such as `$.payload.battery.voltage` or `$.topic[1]`
+  are read directly from the message. Release builds use `opt-level = "s"` instead of
+  `"z"`, which makes the binary 0.8 MB larger and the processing faster.
+
 ### Fixed
 
 - Writes to InfluxDB 2 with its web interface enabled were lost without any error.
   That server answers `/api/v3/write_lp` with HTTP 200 and the page of the interface,
   which sinqtt took for a stored write. It now switches to `/api/v2/write` there too.
+  ([#3](https://github.com/hardwario/sinqtt/pull/3), thanks to Josef Schlehofer)
 
 ## [1.1.0] - 2026-12-12
 

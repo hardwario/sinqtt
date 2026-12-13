@@ -2,11 +2,10 @@
 
 use clap::Parser;
 use sinqtt::bridge::{
-    BatchWriter, HttpForwarder, InfluxDBWriter, MAX_BUFFERED_LINES, MessageProcessor, MqttHandler,
-    MqttMessage, ParsedMessage, WriteBuffer,
+    BatchWriter, CompiledPoint, HttpForwarder, InfluxDBWriter, MAX_BUFFERED_LINES,
+    MessageProcessor, MqttHandler, MqttMessage, ParsedMessage, WriteBuffer,
 };
 use sinqtt::cli::Args;
-use sinqtt::config::PointConfig;
 use sinqtt::error::{SinqttError, error_chain};
 use sinqtt::{Config, load_config};
 use std::collections::BTreeSet;
@@ -195,7 +194,9 @@ struct Pipeline {
     buffer: Arc<WriteBuffer>,
     default_bucket: String,
     http: Option<HttpForwarder>,
-    points: Vec<PointConfig>,
+    /// The configured points, with their specs parsed once here rather than
+    /// for every message.
+    points: Vec<CompiledPoint>,
 }
 
 impl Pipeline {
@@ -209,23 +210,35 @@ impl Pipeline {
             buffer,
             default_bucket: config.influxdb.bucket.clone(),
             http,
-            points: config.points.clone(),
+            points: config
+                .points
+                .iter()
+                .cloned()
+                .map(CompiledPoint::new)
+                .collect(),
         })
     }
 
     async fn process_message(&self, msg: &MqttMessage) {
         debug!("Processing message on topic: {}", msg.topic);
 
-        let matching: Vec<&PointConfig> = self
+        let matching: Vec<&CompiledPoint> = self
             .points
             .iter()
-            .filter(|point| self.processor.topic_matches(&point.topic, &msg.topic))
-            .filter(|point| match &point.schedule {
-                Some(schedule) if !self.processor.schedule_matches(schedule) => {
-                    debug!("Skipping {} due to schedule {}", msg.topic, schedule);
-                    false
+            .filter(|point| {
+                self.processor
+                    .topic_matches(&point.config().topic, &msg.topic)
+            })
+            .filter(|point| {
+                let matches = point.schedule_matches();
+                if !matches {
+                    debug!(
+                        "Skipping {} due to schedule {}",
+                        msg.topic,
+                        point.config().schedule.as_deref().unwrap_or_default()
+                    );
                 }
-                _ => true,
+                matches
             })
             .collect();
         if matching.is_empty() {
@@ -243,24 +256,24 @@ impl Pipeline {
             }
         };
 
-        for point_config in matching {
-            self.process_point(point_config, &parsed, msg.received_at)
-                .await;
+        for point in matching {
+            self.process_point(point, &parsed, msg.received_at).await;
         }
     }
 
     async fn process_point(
         &self,
-        point_config: &PointConfig,
+        compiled: &CompiledPoint,
         parsed: &ParsedMessage,
         received_at: jiff::Timestamp,
     ) {
-        let Some(point) = self.processor.build_point(point_config, parsed) else {
+        let Some(point) = compiled.build(parsed) else {
             return;
         };
         let line = point.timestamp_from(received_at).to_line_protocol();
         debug!("Queued for InfluxDB: {line}");
-        let bucket = point_config
+        let bucket = compiled
+            .config()
             .bucket
             .as_deref()
             .unwrap_or(&self.default_bucket);
@@ -268,7 +281,7 @@ impl Pipeline {
 
         // HTTP forwarding does not wait for, or depend on, the InfluxDB write.
         if let Some(forwarder) = &self.http
-            && let Some(content) = self.processor.build_http_content(point_config, parsed)
+            && let Some(content) = compiled.build_http_content(parsed)
             && let Err(e) = forwarder.forward_json(&content).await
         {
             warn!("HTTP forward failed: {}", error_chain(&e));
