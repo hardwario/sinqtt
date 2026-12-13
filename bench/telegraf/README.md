@@ -9,7 +9,7 @@ same load.
 |---|---|---|---|---|
 | Configuration | 28 lines, 496 characters | same | 44 lines, 1047 characters | same as official |
 | Binary size | 4.8 MB | 4.0 MB | 315 MB | 33 MB |
-| CPU time per message | 53 µs | 130 µs | 99 µs | 96 µs |
+| CPU time per message | 53 µs | 130 µs | 97 µs | 96 µs |
 | Instructions per message | 123 000 | 475 000 | 208 000 | 199 000 |
 | CPU time for a 100 000-message burst | 0.5 s | 2.6 s | 3.0 s | 3.6 s |
 | Memory when idle | 10 MiB | 6.5 MiB | 137 MiB | 25 MiB |
@@ -22,7 +22,7 @@ release. Medians of two to five runs on an Apple M5 Pro (macOS). All results are
 [results/](results/).
 
 - **CPU**: sinqtt needs about half the CPU time of Telegraf per message (53 µs against
-  99 µs, or 96 µs for the custom build) and 40% fewer instructions. In a burst, when
+  97 µs, or 96 µs for the custom build) and 40% fewer instructions. In a burst, when
   messages arrive back to back, it needs about a sixth. sinqtt 1.1.0 needed more than Telegraf;
   see [CPU](#cpu) for what changed.
 - **Memory and size**: compared with the official Telegraf binary, which is what the
@@ -51,13 +51,15 @@ file or object store, and run times longer than a few minutes.
 [cpu.sh](cpu.sh) measures the CPU work over the whole life of the bridge process with
 `/usr/bin/time -l`: 30 000 messages at 1000 per second (10 topics, QoS 1), until every
 point is stored. The cost of starting and idling for as long, measured without messages, is
-subtracted: 0.05 billion instructions for sinqtt, 0.18 billion for the custom Telegraf and
-1.0 billion for the official one. The variants of each table ran in turns in the same
-session.
+subtracted: 0.05 billion instructions and no measurable CPU time for sinqtt, 0.18 billion
+and 0.03 s for the custom Telegraf, and 1.0 billion and 0.14 s for the official one. These
+are the medians of the idle runs in
+[results/2026-12-13-cpu-1.1.0-night.tsv](results/2026-12-13-cpu-1.1.0-night.tsv). The
+variants of each table ran in turns in the same session.
 
 Instructions retired is the steadier measure: unlike CPU time, it does not depend on whether
 a process ran on a performance or an efficiency core or at which clock speed. CPU time also
-varies between sessions: the same Telegraf took 97 µs per message in one session and 117 µs
+varies between sessions: the same Telegraf took 97 µs per message in one session and 116 µs
 in another. Compare figures within one table only.
 
 Final comparison, three runs each (medians, with the range):
@@ -65,7 +67,7 @@ Final comparison, three runs each (medians, with the range):
 | Variant | Instructions per message | CPU time per message |
 |---------|-------------------------:|---------------------:|
 | sinqtt, after 1.1.0 | 123 000 (118 000–156 000) | 53 µs (49–72) |
-| Telegraf 1.40.4, official binary | 208 000 (204 000–210 000) | 99 µs (97–104) |
+| Telegraf 1.40.4, official binary | 208 000 (204 000–210 000) | 97 µs (95–102) |
 | Telegraf 1.40.4, custom build | 199 000 (199 000–203 000) | 96 µs (95–97) |
 
 sinqtt 1.1.0 needed 475 000 instructions and 130 µs per message, against 119 000 and
@@ -86,7 +88,7 @@ Optimization levels and threads, with specs parsed once (four runs each, same se
 | `opt-level = 2` | 6.4 MB | 133 000 | 56 µs |
 | `opt-level = 3` | 6.8 MB | 128 000 | 57 µs |
 | `opt-level = "z"`, `TOKIO_WORKER_THREADS=2` | 4.0 MB | 135 000 | 62 µs |
-| Telegraf 1.40.4, official binary | 315 MB | 246 000 | 117 µs |
+| Telegraf 1.40.4, official binary | 315 MB | 246 000 | 116 µs |
 
 Most of what remains is in the operating system: reading from the socket, sending the QoS 1
 acknowledgement for each message, and waking threads. In a burst, sinqtt reads many
