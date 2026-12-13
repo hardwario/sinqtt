@@ -128,7 +128,8 @@ Each of these is covered by tests and fixed a real bug:
   release workflow checks that the tag matches Cargo.toml and that the changelog section
   exists, builds the binaries for six platforms, publishes the release with the
   changelog section as its notes, and then publishes the Docker image
-  `ghcr.io/hardwario/sinqtt`. Run `docker.yml` by hand to publish the image of an earlier tag.
+  `ghcr.io/hardwario/sinqtt` and the crate on crates.io (trusted publishing, no token). Run
+  `docker.yml` by hand to publish the image of an earlier tag.
 - Never commit secrets. Configuration files and fixtures take tokens and passwords from
   environment variables (`${INFLUXDB_TOKEN}`).
 - Do not commit tool-specific agent files (for example `CLAUDE.md`, `.claude/`, `.cursor/`).
