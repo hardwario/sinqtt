@@ -44,7 +44,8 @@ const API_V2: u8 = 1;
 /// `InfluxDB` writer for sending data points.
 ///
 /// The writer first uses the `InfluxDB` 3 write API and switches to the v2
-/// API for good if the server does not provide it (HTTP 404 or 405).
+/// API for good if the server does not provide it (HTTP 404 or 405, or the
+/// HTTP 200 that `InfluxDB` 2 sends with the page of its web interface).
 pub struct InfluxDBWriter {
     client: Client,
     v3_url: Url,
@@ -155,10 +156,16 @@ impl InfluxDBWriter {
             let response = self.send(request, body.clone()).await?;
             let status = response.status();
 
-            if status.is_success() {
+            // InfluxDB 3 confirms a write with 204. InfluxDB 2 does not know
+            // this path and answers it with 200 and the page of its web
+            // interface, whatever the token is.
+            let not_provided = status == StatusCode::OK
+                || status == StatusCode::NOT_FOUND
+                || status == StatusCode::METHOD_NOT_ALLOWED;
+            if status.is_success() && !not_provided {
                 return Ok(());
             }
-            if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+            if not_provided {
                 info!("InfluxDB does not provide /api/v3/write_lp ({status}); using /api/v2/write");
                 self.api.store(API_V2, Ordering::Relaxed);
             } else {
