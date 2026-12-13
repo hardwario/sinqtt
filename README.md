@@ -169,7 +169,7 @@ influxdb:
 ```
 
 - Without a scheme, `host` uses plain HTTP. For HTTPS, sinqtt checks the server certificate with the operating system's trust store, so on Linux the `ca-certificates` package (or equivalent) must be installed.
-- sinqtt writes with the InfluxDB 3 API (`/api/v3/write_lp`). If the server does not provide it (HTTP 404 or 405), it switches to the v2 API (`/api/v2/write`), which InfluxDB 2.x, InfluxDB Cloud and InfluxDB 3 provide. The log shows which API is used.
+- sinqtt writes with the InfluxDB 3 API (`/api/v3/write_lp`). If the server does not provide it (HTTP 404 or 405, or the HTTP 200 with which InfluxDB 2 serves its web interface), it switches to the v2 API (`/api/v2/write`), which InfluxDB 2.x, InfluxDB Cloud and InfluxDB 3 provide. The log shows which API is used.
 
 ### Points
 

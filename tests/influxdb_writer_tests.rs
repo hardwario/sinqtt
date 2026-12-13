@@ -207,6 +207,37 @@ async fn test_falls_back_to_v2_when_v3_missing() {
 }
 
 #[tokio::test]
+async fn test_falls_back_to_v2_when_v3_answers_with_a_page() {
+    // InfluxDB 2 with its web interface answers every unknown path like this.
+    let server = MockServer::start(|request| {
+        if request.is_v3() {
+            (200, "<!doctype html><html></html>".to_string())
+        } else {
+            (204, String::new())
+        }
+    })
+    .await;
+    let writer = InfluxDBWriter::new(&server.config(false)).expect("writer");
+
+    writer
+        .write_lines("bucket1", &lines(&["m v=1"]))
+        .await
+        .expect("first write");
+    writer
+        .write_lines("bucket1", &lines(&["m v=2"]))
+        .await
+        .expect("second write");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "one v3 probe, then two v2 writes");
+    assert!(requests[0].is_v3());
+    assert!(requests[1].is_v2());
+    assert_eq!(requests[1].body, "m v=1");
+    assert!(requests[2].is_v2());
+    assert_eq!(writer.api(), WriteApi::V2);
+}
+
+#[tokio::test]
 async fn test_v3_partial_write_counts_as_success() {
     let server = MockServer::start(|_| (400, PARTIAL_WRITE.to_string())).await;
     let writer = InfluxDBWriter::new(&server.config(false)).expect("writer");

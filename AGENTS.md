@@ -72,7 +72,8 @@ Each of these is covered by tests and fixed a real bug:
   one point per series and timestamp, so equal timestamps overwrite data.
 - Line protocol escaping includes `\n`, `\r` and `\t`, which prevents injecting points
   through tag values.
-- Writes use `/api/v3/write_lp` and switch to `/api/v2/write` on HTTP 404 or 405.
+- Writes use `/api/v3/write_lp` and switch to `/api/v2/write` on HTTP 404 or 405, and on
+  HTTP 200, which InfluxDB 2 sends with the page of its web interface.
   Connection errors, 429 and 5xx are retried (`InfluxDbUnavailable`). Responses 400 and 422
   mean rejected data (`InfluxDbRejected`); with the v2 API, the batch is split to isolate
   the bad lines. Other errors drop the batch and are logged. The buffer holds at most
