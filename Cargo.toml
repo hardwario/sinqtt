@@ -10,6 +10,18 @@ repository = "https://github.com/hardwario/sinqtt"
 readme = "README.md"
 keywords = ["mqtt", "influxdb", "iot", "bridge", "jsonpath"]
 categories = ["command-line-utilities", "network-programming"]
+# Only what is needed to build and test the crate.
+exclude = [
+    ".cargo/",
+    ".dockerignore",
+    ".github/",
+    "AGENTS.md",
+    "bench/",
+    "clippy.toml",
+    "Cross.toml",
+    "Dockerfile",
+    "examples/",
+]
 
 [features]
 default = []
