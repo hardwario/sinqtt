@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Docker images for `linux/amd64`, `linux/arm64` and `linux/arm/v7` at
   `ghcr.io/hardwario/sinqtt`, built from the release binaries, starting with 1.2.0.
 - A Docker Compose example with Mosquitto and InfluxDB 3 Core in `examples/quickstart`.
+- sinqtt is on [crates.io](https://crates.io/crates/sinqtt), from 1.2.0:
+  `cargo install --locked sinqtt`. Each release is published there automatically.
 
 ## [1.2.0] - 2026-12-13
 

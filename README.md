@@ -2,6 +2,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/hardwario/sinqtt/ci.yml)](https://github.com/hardwario/sinqtt/actions)
 [![GitHub Release](https://img.shields.io/github/v/release/hardwario/sinqtt?sort=semver)](https://github.com/hardwario/sinqtt/releases)
+[![crates.io](https://img.shields.io/crates/v/sinqtt)](https://crates.io/crates/sinqtt)
 [![GitHub License](https://img.shields.io/github/license/hardwario/sinqtt)](https://github.com/hardwario/sinqtt/blob/main/LICENSE)
 
 A fast, lightweight MQTT to InfluxDB bridge for IoT applications, written in Rust. It subscribes to MQTT topics, extracts values from the topics and the messages with JSONPath and expressions, and writes them to InfluxDB 3 (or InfluxDB 2.x). One binary of about 5 MB and one YAML file.
@@ -134,6 +135,14 @@ sudo mv sinqtt-linux-x86_64 /usr/local/bin/sinqtt
 ```
 
 Binaries are available for Linux (x86_64, aarch64, armv7), macOS (x86_64, aarch64) and Windows (x86_64).
+
+### From crates.io
+
+```bash
+cargo install --locked sinqtt
+```
+
+This builds sinqtt from source and needs Rust 1.100 or newer.
 
 ### From source
 
