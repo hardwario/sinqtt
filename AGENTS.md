@@ -33,6 +33,8 @@ Data flow: MQTT event loop (`bridge/mqtt.rs`) → channel → processing task (`
 | `src/error.rs` | Error types (`SinqttError`, `ConfigError`, `ExpressionError`) and `error_chain` |
 | `tests/` | Integration tests, fixtures and `stress_test.sh` |
 | `bench/telegraf/` | Benchmark against Telegraf: same pipeline, memory, CPU and burst throughput |
+| `examples/quickstart/` | Docker Compose example with Mosquitto and InfluxDB 3 Core, shown in README.md |
+| `Dockerfile`, `.github/workflows/docker.yml` | Docker image packaging the Linux release binaries |
 
 ## Commands
 
@@ -124,8 +126,9 @@ Each of these is covered by tests and fixed a real bug:
 - To release: set the version in Cargo.toml (Cargo.lock follows), add a
   `## [x.y.z] - YYYY-MM-DD` section to CHANGELOG.md, merge, then push the tag `vx.y.z`. The
   release workflow checks that the tag matches Cargo.toml and that the changelog section
-  exists, builds the binaries for six platforms, and publishes the release with the
-  changelog section as its notes.
+  exists, builds the binaries for six platforms, publishes the release with the
+  changelog section as its notes, and then publishes the Docker image
+  `ghcr.io/hardwario/sinqtt`. Run `docker.yml` by hand to publish the image of an earlier tag.
 - Never commit secrets. Configuration files and fixtures take tokens and passwords from
   environment variables (`${INFLUXDB_TOKEN}`).
 - Do not commit tool-specific agent files (for example `CLAUDE.md`, `.claude/`, `.cursor/`).
