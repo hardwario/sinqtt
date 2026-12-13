@@ -5,7 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.2.0] - 2026-12-13
+
+### Added
+
+- [A benchmark against Telegraf](https://github.com/hardwario/sinqtt/blob/main/bench/telegraf/README.md)
+  with the same pipeline in both. sinqtt now needs about half the CPU time of Telegraf per
+  message, and 14 times less memory than its official binary.
 
 ### Changed
 
@@ -93,6 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Initial release: an MQTT to InfluxDB v3 bridge, compatible with the configuration of the
 Python `mqtt2influxdb`.
 
+[1.2.0]: https://github.com/hardwario/sinqtt/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/hardwario/sinqtt/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/hardwario/sinqtt/releases/tag/v1.0.1
 [1.0.0]: https://github.com/hardwario/sinqtt/commit/df768e8
