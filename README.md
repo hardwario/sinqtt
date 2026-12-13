@@ -4,9 +4,81 @@
 [![GitHub Release](https://img.shields.io/github/v/release/hardwario/sinqtt?sort=semver)](https://github.com/hardwario/sinqtt/releases)
 [![GitHub License](https://img.shields.io/github/license/hardwario/sinqtt)](https://github.com/hardwario/sinqtt/blob/main/LICENSE)
 
-A fast, lightweight MQTT to InfluxDB bridge for IoT applications, written in Rust. It subscribes to MQTT topics, extracts values from the messages with JSONPath and expressions, and writes them to InfluxDB 3 (or InfluxDB 2.x).
+A fast, lightweight MQTT to InfluxDB bridge for IoT applications, written in Rust. It subscribes to MQTT topics, extracts values from the topics and the messages with JSONPath and expressions, and writes them to InfluxDB 3 (or InfluxDB 2.x). One binary of about 5 MB and one YAML file.
+
+```yaml
+points:
+  - measurement: chester
+    topic: chester/+/data
+    fields:
+      voltage: $.payload.battery.voltage
+      temperature: $.payload.thermometer.temperature
+      fahrenheit: = 32 + $.payload.thermometer.temperature * 9 / 5
+    tags:
+      id: $.topic[1]
+```
+
+With this configuration, the message `{"battery": {"voltage": 3.61}, "thermometer": {"temperature": 4.25}}` on the topic `chester/garage/data` becomes the point:
+
+```
+chester,id=garage fahrenheit=39.65,temperature=4.25,voltage=3.61
+```
 
 > The name `sinqtt` is derived from a combination of "Sink" and "MQTT".
+
+---
+
+## Why sinqtt
+
+- **One YAML file.** Each point maps a topic to a measurement, with tags and fields taken from the topic and the message. There are no plugins to choose and combine, and computed fields need no scripting.
+- **Light.** It suits gateways and small servers. In a [benchmark](bench/telegraf/README.md) with the same pipeline set up in Telegraf and the same load:
+
+  | | sinqtt 1.2.0 | Telegraf 1.40.4 |
+  |---|---:|---:|
+  | CPU time per message | 53 µs | 99 µs |
+  | Memory when idle | 10 MiB | 137 MiB |
+  | Peak memory at 1000 messages/s | 11 MiB | 163 MiB |
+  | Binary size | 4.8 MB | 315 MB |
+  | Configuration | 28 lines | 44 lines, with a Starlark script |
+
+  Measured on macOS (Apple M5 Pro) with the official Telegraf binary. A Telegraf built with only the plugins it needs uses less memory (25 MiB when idle); the benchmark has the details.
+- **No silent data loss.** Every message gets its own timestamp, so points of the same series never overwrite each other in InfluxDB. Writes are batched in the background and retried while InfluxDB is unavailable, without holding up MQTT.
+- **Reads mqtt2influxdb configurations.** sinqtt uses the configuration format of the Python [mqtt2influxdb](https://github.com/hardwario/mqtt2influxdb), so existing setups can switch without rewriting their configuration.
+
+If you need inputs other than MQTT or outputs other than InfluxDB, Telegraf is the better choice.
+
+---
+
+## Try it with Docker Compose
+
+[examples/quickstart](examples/quickstart) runs Mosquitto, InfluxDB 3 Core and sinqtt with [this configuration](examples/quickstart/sinqtt.yml):
+
+```bash
+git clone https://github.com/hardwario/sinqtt.git
+cd sinqtt/examples/quickstart
+docker compose up -d
+```
+
+Publish two messages:
+
+```bash
+docker compose exec mosquitto mosquitto_pub -t node/kitchen/thermometer/0/temperature -m 21.5
+docker compose exec mosquitto mosquitto_pub -t chester/garage/data \
+  -m '{"battery": {"voltage": 3.61}, "thermometer": {"temperature": 4.25}}'
+```
+
+Then query InfluxDB:
+
+```console
+$ docker compose exec influxdb3 influxdb3 query --database sensors "SELECT * FROM chester"
++------------+--------+-------------+-------------------------------+---------+
+| fahrenheit | id     | temperature | time                          | voltage |
++------------+--------+-------------+-------------------------------+---------+
+| 39.65      | garage | 4.25        | 2026-12-13T08:53:46.462966298 | 3.61    |
++------------+--------+-------------+-------------------------------+---------+
+```
+
+The broker listens on `localhost:1883` and InfluxDB on `localhost:8181` (without authentication), so you can also publish from your own devices and tools. `docker compose logs sinqtt` shows the bridge's log, and `docker compose down -v` removes everything.
 
 ---
 
@@ -25,7 +97,6 @@ A fast, lightweight MQTT to InfluxDB bridge for IoT applications, written in Rus
 - TLS and client certificates (mutual TLS) for MQTT
 - Gzip compression of InfluxDB writes
 - Automatic MQTT reconnection, and a daemon mode that retries when the bridge fails
-- Low CPU and memory use: in a [benchmark against Telegraf](bench/telegraf/README.md), about half its CPU time per message, and 14 times less memory than its official binary
 
 ---
 
@@ -38,6 +109,19 @@ A fast, lightweight MQTT to InfluxDB bridge for IoT applications, written in Rus
 ---
 
 ## Installation
+
+### Docker
+
+Images for `linux/amd64`, `linux/arm64` and `linux/arm/v7` are published on the GitHub Container Registry:
+
+```bash
+docker run -d --name sinqtt --restart unless-stopped \
+  -v /path/to/config.yml:/etc/sinqtt/config.yml:ro \
+  -e INFLUXDB_TOKEN=apiv3_... \
+  ghcr.io/hardwario/sinqtt:1
+```
+
+The tags follow the releases: `1.2.0`, `1.2`, `1` and `latest`. The image runs `sinqtt --config /etc/sinqtt/config.yml --daemon` as a non-root user. In a container, `localhost` is the container itself: give the broker and InfluxDB by their host names or addresses (in Docker Compose, their service names).
 
 ### Release binaries
 
