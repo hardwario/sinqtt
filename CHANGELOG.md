@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Docker images for `linux/amd64`, `linux/arm64` and `linux/arm/v7` at
+  `ghcr.io/hardwario/sinqtt`, built from the release binaries, starting with 1.2.0.
+- A Docker Compose example with Mosquitto and InfluxDB 3 Core in `examples/quickstart`.
+
 ## [1.2.0] - 2026-12-13
 
 ### Added

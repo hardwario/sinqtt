@@ -1,0 +1,41 @@
+# sinqtt with Mosquitto and InfluxDB 3 Core, to try it on one machine.
+# Start with `docker compose up -d`; see "Try it with Docker Compose" in the README.
+#
+# InfluxDB runs without authentication and both servers listen on 127.0.0.1 only.
+# Do not use this setup as it is in production.
+name: sinqtt-quickstart
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    ports:
+      - "127.0.0.1:1883:1883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  influxdb3:
+    image: influxdb:3-core
+    command:
+      - influxdb3
+      - serve
+      - --node-id=node0
+      - --object-store=file
+      - --data-dir=/var/lib/influxdb3/data
+      - --without-auth
+    ports:
+      - "127.0.0.1:8181:8181"
+    volumes:
+      # The image owns /var/lib/influxdb3, so a new volume mounted here is writable.
+      - influxdb3-data:/var/lib/influxdb3
+
+  sinqtt:
+    image: ghcr.io/hardwario/sinqtt:1
+    volumes:
+      - ./sinqtt.yml:/etc/sinqtt/config.yml:ro
+    depends_on:
+      - mosquitto
+      - influxdb3
+    restart: unless-stopped
+
+volumes:
+  influxdb3-data:

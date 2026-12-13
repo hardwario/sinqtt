@@ -1,0 +1,36 @@
+# sinqtt configuration for the Docker Compose quick start.
+
+mqtt:
+  host: mosquitto
+  port: 1883
+
+influxdb:
+  host: influxdb3
+  port: 8181
+  # InfluxDB runs without authentication here, so any token is accepted.
+  token: quickstart
+  org: quickstart
+  # InfluxDB 3 creates the database on the first write.
+  bucket: sensors
+
+points:
+  # Topic node/<id>/thermometer/<channel>/temperature, payload 21.5
+  - measurement: temperature
+    topic: node/+/thermometer/+/temperature
+    fields:
+      value:
+        value: $.payload
+        type: float
+    tags:
+      id: $.topic[1]
+      channel: $.topic[3]
+
+  # Topic chester/<id>/data, payload {"battery": {"voltage": 3.61}, "thermometer": {"temperature": 4.25}}
+  - measurement: chester
+    topic: chester/+/data
+    fields:
+      voltage: $.payload.battery.voltage
+      temperature: $.payload.thermometer.temperature
+      fahrenheit: = 32 + $.payload.thermometer.temperature * 9 / 5
+    tags:
+      id: $.topic[1]

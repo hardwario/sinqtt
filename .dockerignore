@@ -1,0 +1,4 @@
+# The image only packages release binaries downloaded into dist/.
+*
+!dist/sinqtt-linux-*
+dist/*.sha256
