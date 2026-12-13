@@ -1,0 +1,10 @@
+tool	mode	run	messages	stored	real_s	instructions_g	cycles_g	user_s	sys_s
+sinqtt	load	1	30000	30000	38.9	4.721	3.407	0.87	1.28
+telegraf	load	1	30000	30000	41.5	7.277	5.485	1.53	1.68
+telegraf-custom	load	1	30000	30000	41.4	6.164	4.726	1.44	1.43
+sinqtt	load	2	30000	30000	38.6	3.585	2.243	0.63	0.83
+telegraf	load	2	30000	30000	41.4	7.236	4.807	1.40	1.66
+telegraf-custom	load	2	30000	30000	41.4	6.151	4.303	1.43	1.52
+sinqtt	load	3	30000	30000	38.6	3.735	2.245	0.66	0.92
+telegraf	load	3	30000	30000	38.6	7.120	4.859	1.41	1.59
+telegraf-custom	load	3	30000	30000	38.6	6.278	5.411	1.45	1.45

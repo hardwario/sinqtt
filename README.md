@@ -25,6 +25,7 @@ A fast, lightweight MQTT to InfluxDB bridge for IoT applications, written in Rus
 - TLS and client certificates (mutual TLS) for MQTT
 - Gzip compression of InfluxDB writes
 - Automatic MQTT reconnection, and a daemon mode that retries when the bridge fails
+- Low CPU and memory use: in a [benchmark against Telegraf](bench/telegraf/README.md), about half its CPU time per message, and 14 times less memory than its official binary
 
 ---
 

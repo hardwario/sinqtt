@@ -32,6 +32,7 @@ Data flow: MQTT event loop (`bridge/mqtt.rs`) → channel → processing task (`
 | `src/expr/` | Expression language (`parser.rs`, `evaluator.rs`) |
 | `src/error.rs` | Error types (`SinqttError`, `ConfigError`, `ExpressionError`) and `error_chain` |
 | `tests/` | Integration tests, fixtures and `stress_test.sh` |
+| `bench/telegraf/` | Benchmark against Telegraf: same pipeline, memory, CPU and burst throughput |
 
 ## Commands
 
@@ -106,6 +107,9 @@ Each of these is covered by tests and fixed a real bug:
   `tests/`. Add tests for new behaviour, and a regression test for every bug fix.
 - `tests/influxdb_writer_tests.rs` runs a small mock HTTP server for testing the InfluxDB
   writer (API selection, partial writes, retries, batching) without a real InfluxDB.
+- After changes to message processing, compare the CPU per message with
+  `bench/telegraf/cpu.sh` (instructions retired, before and after, in the same session); see
+  `bench/telegraf/README.md`. It needs macOS, Mosquitto, InfluxDB 3 Core and Telegraf.
 - For end-to-end checks, run Mosquitto and InfluxDB 3 Core locally, start sinqtt with
   `tests/fixtures/stress-test-config.yml` (settings come from environment variables such as
   `INFLUXDB_TOKEN`), and run `tests/stress_test.sh`. InfluxDB 3 Core allows at most five

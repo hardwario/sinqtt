@@ -1,0 +1,31 @@
+mqtt:
+  host: 127.0.0.1
+  port: ${MQTT_PORT:18830}
+
+influxdb:
+  host: 127.0.0.1
+  port: ${INFLUX_PORT:18181}
+  token: ${INFLUX_TOKEN:bench}
+  org: bench
+  bucket: sinqtt
+
+points:
+  - measurement: temperature
+    topic: node/+/thermometer/+/temperature
+    fields:
+      value:
+        value: $.payload
+        type: float
+    tags:
+      id: $.topic[1]
+      channel: $.topic[3]
+
+  - measurement: chester
+    topic: chester/+/data
+    fields:
+      voltage: $.payload.battery.voltage
+      temperature: $.payload.thermometer.temperature
+      rssi: $.payload.rssi
+      fahrenheit: = 32 + $.payload.thermometer.temperature * 9 / 5
+    tags:
+      id: $.topic[1]
