@@ -48,6 +48,11 @@ pub enum SinqttError {
     #[error("InfluxDB rejected data: {0}")]
     InfluxDbRejected(String),
 
+    /// The write request was larger than `InfluxDB`, or a proxy in front of
+    /// it, accepts (HTTP 413). Smaller requests can succeed.
+    #[error("InfluxDB write request too large: {0}")]
+    InfluxDbTooLarge(String),
+
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 

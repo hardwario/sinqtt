@@ -170,7 +170,8 @@ impl BatchWriter {
     /// Write `lines` to `bucket`, returning how many were accepted.
     ///
     /// The v2 API rejects a whole request for one bad line, so on 400/422 the
-    /// batch is split in halves until the bad lines are isolated.
+    /// batch is split in halves until the bad lines are isolated. With either
+    /// API, a batch too large for one request (413) is split until it fits.
     async fn write_bucket(
         &self,
         bucket: &str,
@@ -190,13 +191,8 @@ impl BatchWriter {
                     );
                     written += chunk.len();
                 }
-                Err(SinqttError::InfluxDbRejected(e))
-                    if chunk.len() > 1 && self.writer.api() == WriteApi::V2 =>
-                {
-                    debug!(
-                        "{e}; splitting {} points to find rejected ones",
-                        chunk.len()
-                    );
+                Err(e) if chunk.len() > 1 && self.can_split(&e) => {
+                    debug!("{e}; splitting {} points", chunk.len());
                     let second = chunk.split_off(chunk.len() / 2);
                     chunks.push(second);
                     chunks.push(chunk);
@@ -212,6 +208,16 @@ impl BatchWriter {
             }
         }
         written
+    }
+
+    /// Whether writing the two halves of a batch separately can succeed.
+    fn can_split(&self, error: &SinqttError) -> bool {
+        match error {
+            SinqttError::InfluxDbTooLarge(_) => true,
+            // The v3 API stores the valid lines of a batch itself.
+            SinqttError::InfluxDbRejected(_) => self.writer.api() == WriteApi::V2,
+            _ => false,
+        }
     }
 
     async fn write_with_retry(

@@ -105,7 +105,7 @@ The broker listens on `localhost:1883` and InfluxDB on `localhost:8181` (without
 
 - An MQTT broker (MQTT 3.1.1), such as Mosquitto
 - InfluxDB 3 Core or Enterprise, InfluxDB 2.x, or InfluxDB Cloud
-- Rust 1.100 or newer, only for building from source
+- Rust 1.101 or newer, only for building from source
 
 ---
 
@@ -122,7 +122,7 @@ docker run -d --name sinqtt --restart unless-stopped \
   ghcr.io/hardwario/sinqtt:1
 ```
 
-The tags follow the releases: `1.2.0`, `1.2`, `1` and `latest`. The image runs `sinqtt --config /etc/sinqtt/config.yml --daemon` as a non-root user. In a container, `localhost` is the container itself: give the broker and InfluxDB by their host names or addresses (in Docker Compose, their service names).
+The tags follow the releases: `1.3.0`, `1.3`, `1` and `latest`. The image runs `sinqtt --config /etc/sinqtt/config.yml --daemon` as a non-root user. In a container, `localhost` is the container itself: give the broker and InfluxDB by their host names or addresses (in Docker Compose, their service names).
 
 ### Release binaries
 
@@ -142,7 +142,7 @@ Binaries are available for Linux (x86_64, aarch64, armv7), macOS (x86_64, aarch6
 cargo install --locked sinqtt
 ```
 
-This builds sinqtt from source and needs Rust 1.100 or newer.
+This builds sinqtt from source and needs Rust 1.101 or newer.
 
 ### From source
 
@@ -219,9 +219,9 @@ Options:
   -V, --version          Print version
 ```
 
-- `--test` checks the whole configuration: required values, TLS files, topic filters, JSONPaths, expressions, field types, schedules and the HTTP destination. It prints `Configuration file is valid.` or the first error and exits with status 1.
+- `--test` checks the whole configuration: required values, TLS files, the InfluxDB address and token, topic filters, JSONPaths, expressions, field types, schedules and the HTTP destination. It prints `Configuration file is valid.` or the first error and exits with status 1.
 - Without `--daemon`, sinqtt exits with status 1 if it cannot connect to the MQTT broker. Once connected, it reconnects by itself (with a back-off of up to 30 seconds). With `--daemon`, it also retries the initial connection, every 30 seconds.
-- On `SIGTERM` or Ctrl+C, sinqtt disconnects from the broker, writes the points it holds (for up to 10 seconds) and exits with status 0.
+- On `SIGTERM` or Ctrl+C, sinqtt disconnects from the broker, writes the points and sends the HTTP forwards it holds (for up to 10 seconds) and exits with status 0.
 
 ### Logging
 
@@ -264,6 +264,7 @@ influxdb:
 
 - Without a scheme, `host` uses plain HTTP. For HTTPS, sinqtt checks the server certificate with the operating system's trust store, so on Linux the `ca-certificates` package (or equivalent) must be installed.
 - sinqtt writes with the InfluxDB 3 API (`/api/v3/write_lp`). If the server does not provide it (HTTP 404 or 405, or the HTTP 200 with which InfluxDB 2 serves its web interface), it switches to the v2 API (`/api/v2/write`), which InfluxDB 2.x, InfluxDB Cloud and InfluxDB 3 provide. The log shows which API is used.
+- `host` must be the server's final address. Redirects are followed only if they repeat the write (HTTP 307 and 308). With any other redirect, for example from HTTP to HTTPS or to a login page, the points are dropped and the log shows where the server redirects to.
 
 ### Points
 
@@ -343,7 +344,7 @@ fields:
 ```
 
 - Operators: `+`, `-`, `*`, `/` (always floating-point division), `%`, `^` (power, right-associative: `2 ^ 3 ^ 2` is `2 ^ 9`), unary `-` (`-2 ^ 2` is `-4`), and parentheses.
-- Functions: `abs`, `ceil`, `floor`, `round(x)` and `round(x, digits)`, `trunc`, `sqrt`, `exp`, `ln`, `log(x)` (base 10) and `log(x, base)`, `log10`, `log2`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `pow(x, y)`, `min(...)`, `max(...)`.
+- Functions: `abs`, `ceil`, `floor`, `round(x)` and `round(x, digits)`, `trunc`, `sqrt`, `exp`, `ln`, `log(x)` (natural logarithm, like `ln`) and `log(x, base)`, `log10`, `log2`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `pow(x, y)`, `min(...)`, `max(...)`.
 - Constants: `PI`, `E`.
 - Variables can be numbers, numeric strings or booleans (1 or 0). If a variable is missing or the result is not a finite number (for example division by zero), the field is left out.
 
@@ -398,7 +399,7 @@ http:
   password: pass
 ```
 
-For each written point with `httpcontent`, sinqtt sends the values as a JSON object of strings, for example `{"temp": "21.5"}`. Forwarding does not depend on the InfluxDB write. Failed requests are logged and not retried.
+For each written point with `httpcontent`, sinqtt sends the values as a JSON object of strings, for example `{"temp": "21.5"}`. Requests are sent one at a time, in order. Forwarding does not depend on the InfluxDB write, and a slow destination does not hold up messages or InfluxDB writes: up to 10 000 requests wait in a queue, and beyond that new ones are dropped, with a warning. Failed requests are logged and not retried.
 
 ### Base64 decoding (optional)
 
@@ -417,6 +418,8 @@ decodes the Base64 value at `source`, which can then be used as `$.base64decoded
 - Each point gets the time the message was received, in nanoseconds. Messages received within the clock's resolution get distinct timestamps, so they do not overwrite each other in InfluxDB.
 - Points are queued and written in batches of up to 5000 lines per request and bucket. A slow or unavailable InfluxDB never blocks MQTT.
 - If InfluxDB cannot be reached or answers with HTTP 429 or 5xx, the batch is retried with a back-off of up to 30 seconds. Up to 100 000 points are kept meanwhile; beyond that the oldest are dropped, with a warning.
+- If a batch is larger than InfluxDB or a proxy in front of it accepts (HTTP 413), it is split into smaller requests.
+- Backslashes at the end of measurements, tag values, and tag and field names are left out, because InfluxDB does not accept them.
 - Points that InfluxDB rejects (for example a field type conflict) are logged and dropped; the other points of the batch are written.
 
 ---

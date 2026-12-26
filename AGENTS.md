@@ -12,7 +12,8 @@ compatible; any deliberate behaviour change must be listed in CHANGELOG.md.
 
 Data flow: MQTT event loop (`bridge/mqtt.rs`) → channel → processing task (`main.rs`,
 `bridge/processor.rs`) → `WriteBuffer` → `BatchWriter` (`bridge/batch.rs`) → InfluxDB
-(`bridge/influxdb.rs`). HTTP forwarding (`bridge/http.rs`) runs in the processing task.
+(`bridge/influxdb.rs`). HTTP forwarding (`bridge/http.rs`) runs in its own task, fed by a
+bounded queue from the processing task.
 
 ## Layout
 
@@ -28,7 +29,7 @@ Data flow: MQTT event loop (`bridge/mqtt.rs`) → channel → processing task (`
 | `src/bridge/spec.rs` | Value specs (literal, JSONPath, expression) parsed once; simple JSONPaths read directly |
 | `src/bridge/influxdb.rs` | Points, line protocol escaping, v3/v2 write API, error classification |
 | `src/bridge/batch.rs` | Write buffer, batching, retries, splitting rejected v2 batches |
-| `src/bridge/http.rs` | HTTP forwarding |
+| `src/bridge/http.rs` | HTTP forwarding, in its own task |
 | `src/expr/` | Expression language (`parser.rs`, `evaluator.rs`) |
 | `src/error.rs` | Error types (`SinqttError`, `ConfigError`, `ExpressionError`) and `error_chain` |
 | `tests/` | Integration tests, fixtures and `stress_test.sh` |
@@ -64,8 +65,9 @@ builds for `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`
   `error_chain(&e)`, so that the root cause, such as "Connection refused", is included.
 - Never parse a JSONPath, an expression or a schedule for each message: `CompiledPoint`
   parses them once when the bridge starts. Parsing per message tripled the CPU time.
-- Never make the MQTT event loop or the processing task wait for InfluxDB. Processing pushes
-  lines into `WriteBuffer`, and `BatchWriter` writes them in the background.
+- Never make the MQTT event loop or the processing task wait for InfluxDB or the HTTP
+  destination. Processing pushes lines into `WriteBuffer`, and `BatchWriter` writes them in
+  the background; HTTP forwards go through `ForwardQueue` to the forwarder's task.
 - New configuration options need validation in `config/validation.rs`, tests in
   `tests/config_tests.rs`, and documentation in README.md.
 - Keep `cargo fmt` and `cargo clippy -- -D warnings` clean. Comments explain why, not what.
@@ -77,17 +79,23 @@ Each of these is covered by tests and fixed a real bug:
 - Every MQTT message gets a distinct, increasing timestamp (`UniqueClock`). InfluxDB keeps only
   one point per series and timestamp, so equal timestamps overwrite data.
 - Line protocol escaping includes `\n`, `\r` and `\t`, which prevents injecting points
-  through tag values.
+  through tag values. Trailing backslashes are removed and backslashes before an escaped
+  character are doubled; otherwise a value such as `x\` swallows the next tag.
 - Writes use `/api/v3/write_lp` and switch to `/api/v2/write` on HTTP 404 or 405, and on
   HTTP 200, which InfluxDB 2 sends with the page of its web interface.
   Connection errors, 429 and 5xx are retried (`InfluxDbUnavailable`). Responses 400 and 422
   mean rejected data (`InfluxDbRejected`); with the v2 API, the batch is split to isolate
-  the bad lines. Other errors drop the batch and are logged. The buffer holds at most
-  `MAX_BUFFERED_LINES` and drops the oldest lines beyond that.
+  the bad lines. Response 413 (`InfluxDbTooLarge`) splits the batch with either API. Other
+  errors drop the batch and are logged. The buffer holds at most `MAX_BUFFERED_LINES` and
+  drops the oldest lines beyond that.
+- The InfluxDB client follows only redirects 307 and 308. The others turn the write into a
+  GET, and the page that answers it would pass for a stored write.
+- A token that cannot be sent in an HTTP header is a configuration error, not an outage to
+  retry.
 - Cron schedules use standard weekdays (0 and 7 are Sunday), local time, and require both
   the day of month and the weekday to match when both are restricted.
 - Expressions use `f64` arithmetic: `/` is true division, `^` is right-associative, and
-  `-2 ^ 2` is `-4`.
+  `-2 ^ 2` is `-4`. `log(x)` is the natural logarithm, as in mqtt2influxdb.
 - `${VAR}` is expanded in values only, never in keys, and expanded values are not expanded
   again.
 

@@ -1,5 +1,8 @@
 //! Configuration types for sinqtt.
 
+use crate::error::ConfigError;
+use reqwest::Url;
+use reqwest::header::HeaderValue;
 use serde::de::{self, Deserializer, Unexpected, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -56,6 +59,36 @@ pub struct InfluxDBConfig {
     pub bucket: String,
     #[serde(default, deserialize_with = "deserialize_bool")]
     pub enable_gzip: bool,
+}
+
+impl InfluxDBConfig {
+    /// The server's URL. `host` may include a scheme (`https://...`); plain
+    /// HTTP is the default.
+    pub(crate) fn base_url(&self) -> Result<Url, ConfigError> {
+        let host = self.host.trim_end_matches('/');
+        let url = if host.starts_with("http://") || host.starts_with("https://") {
+            format!("{host}:{}", self.port)
+        } else {
+            format!("http://{host}:{}", self.port)
+        };
+        Url::parse(&url).map_err(|e| {
+            ConfigError::Validation(format!(
+                "influxdb.host and influxdb.port do not form a valid URL '{url}': {e}"
+            ))
+        })
+    }
+
+    /// The `Authorization` header for the token.
+    pub(crate) fn authorization(&self) -> Result<HeaderValue, ConfigError> {
+        let mut value = HeaderValue::from_str(&format!("Token {}", self.token)).map_err(|_| {
+            ConfigError::Validation(
+                "influxdb.token contains a line break or another character that cannot be sent in an HTTP header"
+                    .into(),
+            )
+        })?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
 }
 
 fn default_influxdb_port() -> u16 {

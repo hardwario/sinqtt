@@ -2,11 +2,13 @@
 
 use super::influxdb::http_client;
 use crate::config::HttpConfig;
-use crate::error::SinqttError;
+use crate::error::{SinqttError, error_chain};
 use reqwest::Client;
+use reqwest::redirect::Policy;
 use serde_json::Value;
 use std::collections::HashMap;
-use tracing::debug;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
 
 /// HTTP forwarder for sending data to webhooks.
 pub struct HttpForwarder {
@@ -67,7 +69,7 @@ impl HttpForwarder {
         })?;
 
         Ok(Self {
-            client: http_client()?,
+            client: http_client(Policy::default())?,
             destination: config.destination.clone(),
             action,
             username: config.username.clone(),
@@ -109,6 +111,19 @@ impl HttpForwarder {
         let response = request.json(data).send().await?;
 
         self.handle_response(response).await
+    }
+
+    /// Forward queued data in order until the queue is closed and empty.
+    /// Failures are logged and not retried.
+    ///
+    /// Runs in its own task, so that a slow destination holds up neither
+    /// message processing nor `InfluxDB` writes.
+    pub async fn run(self, mut queue: mpsc::Receiver<Value>) {
+        while let Some(data) = queue.recv().await {
+            if let Err(e) = self.forward_json(&data).await {
+                warn!("HTTP forward failed: {}", error_chain(&e));
+            }
+        }
     }
 
     /// Build the base request with method and auth.

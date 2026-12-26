@@ -79,6 +79,8 @@ fn validate_influxdb(config: &Config) -> Result<(), ConfigError> {
     require_non_empty(&influxdb.token, "InfluxDB token")?;
     require_non_empty(&influxdb.org, "InfluxDB org")?;
     require_non_empty(&influxdb.bucket, "InfluxDB bucket")?;
+    influxdb.base_url()?;
+    influxdb.authorization()?;
     Ok(())
 }
 

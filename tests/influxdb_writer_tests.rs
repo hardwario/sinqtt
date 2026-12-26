@@ -1,7 +1,7 @@
-//! `InfluxDB` writer tests against a mock HTTP server.
+//! `InfluxDB` writer and HTTP forwarder tests against a mock HTTP server.
 
-use sinqtt::bridge::{BatchWriter, InfluxDBWriter, WriteApi, WriteBuffer};
-use sinqtt::config::InfluxDBConfig;
+use sinqtt::bridge::{BatchWriter, HttpForwarder, InfluxDBWriter, WriteApi, WriteBuffer};
+use sinqtt::config::{HttpConfig, InfluxDBConfig};
 use sinqtt::error::SinqttError;
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -36,6 +36,7 @@ impl Request {
     }
 }
 
+/// Answers with a status and a body. The body of a redirect is its location.
 type Responder = Arc<dyn Fn(&Request) -> (u16, String) + Send + Sync>;
 type RequestLog = Arc<Mutex<Vec<Request>>>;
 
@@ -138,8 +139,13 @@ async fn serve(stream: TcpStream, respond: Responder, log: RequestLog) -> std::i
         let (status, response_body) = respond(&request);
         log.lock().expect("request log").push(request);
 
+        let location = if (300..400).contains(&status) {
+            format!("location: {response_body}\r\n")
+        } else {
+            String::new()
+        };
         let response = format!(
-            "HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{response_body}",
+            "HTTP/1.1 {status} Mock\r\n{location}content-type: application/json\r\ncontent-length: {}\r\n\r\n{response_body}",
             response_body.len()
         );
         reader.get_mut().write_all(response.as_bytes()).await?;
@@ -258,6 +264,7 @@ async fn test_error_classification() {
         (429, "", "unavailable"),
         (400, r#"{"error":"bad line"}"#, "rejected"),
         (422, "", "rejected"),
+        (413, "", "too large"),
         (401, "", "other"),
     ] {
         let server = MockServer::start(move |_| (status, body.to_string())).await;
@@ -265,6 +272,7 @@ async fn test_error_classification() {
         let kind = match writer.write_lines("db", &lines(&["m v=1"])).await {
             Err(SinqttError::InfluxDbUnavailable(_)) => "unavailable",
             Err(SinqttError::InfluxDbRejected(_)) => "rejected",
+            Err(SinqttError::InfluxDbTooLarge(_)) => "too large",
             Err(_) => "other",
             Ok(()) => "ok",
         };
@@ -425,4 +433,133 @@ async fn test_batch_writer_v3_rejected_batch_not_split() {
 
     // InfluxDB 3 reports rejected lines itself, so the batch is not split.
     assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn test_redirect_to_a_page_is_not_a_successful_write() {
+    // A proxy that sends clients to a login page. Following the redirect would
+    // turn the write into a GET, whose 200 would pass for a stored write.
+    for status in [301, 302, 303] {
+        let server = MockServer::start(move |request| {
+            if request.target == "/login" {
+                (200, "<html></html>".to_string())
+            } else {
+                (status, "/login".to_string())
+            }
+        })
+        .await;
+        let writer = InfluxDBWriter::new(&server.config(false)).expect("writer");
+
+        let result = writer.write_lines("db", &lines(&["m v=1"])).await;
+
+        let Err(SinqttError::InfluxDb(message)) = result else {
+            panic!("status {status}: {result:?}");
+        };
+        assert!(message.contains("redirects to /login"), "{message}");
+        assert_eq!(server.requests().len(), 1, "status {status}");
+        assert_eq!(writer.api(), WriteApi::V3);
+    }
+}
+
+#[tokio::test]
+async fn test_redirect_that_repeats_the_write_is_followed() {
+    for status in [307, 308] {
+        let server = MockServer::start(move |request| {
+            if request.target == "/moved" {
+                (204, String::new())
+            } else {
+                (status, "/moved".to_string())
+            }
+        })
+        .await;
+        let writer = InfluxDBWriter::new(&server.config(false)).expect("writer");
+
+        writer
+            .write_lines("db", &lines(&["m v=1"]))
+            .await
+            .expect("write");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "status {status}");
+        assert_eq!(requests[1].body, "m v=1");
+    }
+}
+
+#[tokio::test]
+async fn test_batch_writer_splits_too_large_batches() {
+    // InfluxDB 3 limits a request to 10 MB by default, and nginx to 1 MB.
+    for v3 in [true, false] {
+        let server = MockServer::start(move |request| {
+            if request.is_v3() && !v3 {
+                (404, String::new())
+            } else if request.body.len() > 20 {
+                (413, "too large".to_string())
+            } else {
+                (204, String::new())
+            }
+        })
+        .await;
+        let buffer = Arc::new(WriteBuffer::new(100));
+        for i in 1..=9 {
+            buffer.push("a", format!("m v={i}"));
+        }
+        buffer.push("a", "m v=\"longer than the server accepts\"".to_string());
+
+        run_writer(&server, buffer, CancellationToken::new()).await;
+
+        // Everything that fits is written once, in order; the long line is dropped.
+        let written: Vec<String> = server
+            .requests()
+            .iter()
+            .filter(|request| request.is_v3() == v3 && request.body.len() <= 20)
+            .flat_map(|request| lines(&request.body.lines().collect::<Vec<_>>()))
+            .collect();
+        let expected: Vec<String> = (1..=9).map(|i| format!("m v={i}")).collect();
+        assert_eq!(written, expected, "v3: {v3}");
+    }
+}
+
+#[tokio::test]
+async fn test_unusable_token_is_an_error_at_start() {
+    // Sending it can never succeed, so it must not look like an outage.
+    let mut config = config_for_port(8181, false);
+    config.token = "secret\n".to_string();
+    assert!(matches!(
+        InfluxDBWriter::new(&config),
+        Err(SinqttError::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn test_http_forwarder_sends_queue_in_order_and_continues_after_errors() {
+    let server = MockServer::start(|request| {
+        if request.body.contains("bad") {
+            (500, String::new())
+        } else {
+            (200, String::new())
+        }
+    })
+    .await;
+    let forwarder = HttpForwarder::new(&HttpConfig {
+        destination: format!("http://127.0.0.1:{}/hook", server.port),
+        action: "post".to_string(),
+        username: None,
+        password: None,
+    })
+    .expect("forwarder");
+    let (sender, receiver) = tokio::sync::mpsc::channel(10);
+    for value in ["1", "bad", "3"] {
+        sender
+            .send(serde_json::json!({ "v": value }))
+            .await
+            .expect("queue");
+    }
+    drop(sender);
+
+    tokio::time::timeout(Duration::from_secs(20), forwarder.run(receiver))
+        .await
+        .expect("the forwarder stops when the queue is closed");
+
+    let bodies: Vec<String> = server.requests().into_iter().map(|r| r.body).collect();
+    assert_eq!(bodies, [r#"{"v":"1"}"#, r#"{"v":"bad"}"#, r#"{"v":"3"}"#]);
 }
