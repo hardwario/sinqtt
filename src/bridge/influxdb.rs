@@ -2,6 +2,8 @@
 
 use crate::config::InfluxDBConfig;
 use crate::error::{SinqttError, error_chain};
+use reqwest::header::{HeaderValue, LOCATION};
+use reqwest::redirect::{Action, Attempt, Policy};
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -15,8 +17,8 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for a whole request, including the response.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Build the HTTP client shared by the `InfluxDB` writer and HTTP forwarder.
-pub(crate) fn http_client() -> Result<Client, SinqttError> {
+/// Build an HTTP client for the `InfluxDB` writer or the HTTP forwarder.
+pub(crate) fn http_client(redirects: Policy) -> Result<Client, SinqttError> {
     Ok(Client::builder()
         .user_agent(concat!(
             env!("CARGO_PKG_NAME"),
@@ -25,7 +27,25 @@ pub(crate) fn http_client() -> Result<Client, SinqttError> {
         ))
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
+        .redirect(redirects)
         .build()?)
+}
+
+/// Follow only redirects that repeat the write (HTTP 307 and 308).
+///
+/// The others turn the POST into a GET without a body. The page that answers it,
+/// such as a login page, would then pass for a successful write.
+fn follow_write_redirect(attempt: Attempt) -> Action {
+    const MAX_REDIRECTS: usize = 5;
+    let repeats_request = matches!(
+        attempt.status(),
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+    );
+    if repeats_request && attempt.previous().len() <= MAX_REDIRECTS {
+        attempt.follow()
+    } else {
+        attempt.stop()
+    }
 }
 
 /// `InfluxDB` write API in use.
@@ -50,7 +70,7 @@ pub struct InfluxDBWriter {
     client: Client,
     v3_url: Url,
     v2_url: Url,
-    token: String,
+    authorization: HeaderValue,
     default_bucket: String,
     org: String,
     enable_gzip: bool,
@@ -62,27 +82,21 @@ impl InfluxDBWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error if the host does not form a valid URL or the HTTP
-    /// client cannot be created.
+    /// Returns an error if the host does not form a valid URL, the token cannot
+    /// be sent in an HTTP header, or the HTTP client cannot be created.
     pub fn new(config: &InfluxDBConfig) -> Result<Self, SinqttError> {
-        // `host` may include a scheme (https://...); plain HTTP is the default.
-        let host = config.host.trim_end_matches('/');
-        let base_url = if host.starts_with("http://") || host.starts_with("https://") {
-            format!("{host}:{}", config.port)
-        } else {
-            format!("http://{host}:{}", config.port)
+        let base_url = config.base_url()?;
+        let endpoint = |path: &str| {
+            base_url
+                .join(path)
+                .map_err(|e| SinqttError::InfluxDb(format!("invalid URL '{base_url}{path}': {e}")))
         };
-        let (v3_url, v2_url) = Url::parse(&base_url)
-            .and_then(|base| Ok((base.join("/api/v3/write_lp")?, base.join("/api/v2/write")?)))
-            .map_err(|e| {
-                SinqttError::InfluxDb(format!("invalid InfluxDB URL '{base_url}': {e}"))
-            })?;
 
         Ok(Self {
-            client: http_client()?,
-            v3_url,
-            v2_url,
-            token: config.token.clone(),
+            client: http_client(Policy::custom(follow_write_redirect))?,
+            v3_url: endpoint("/api/v3/write_lp")?,
+            v2_url: endpoint("/api/v2/write")?,
+            authorization: config.authorization()?,
             org: config.org.clone(),
             default_bucket: config.bucket.clone(),
             enable_gzip: config.enable_gzip,
@@ -141,7 +155,8 @@ impl InfluxDBWriter {
     /// [`SinqttError::InfluxDbUnavailable`] for failures worth retrying
     /// (connection errors, timeouts, HTTP 429 and 5xx),
     /// [`SinqttError::InfluxDbRejected`] when the data was rejected (HTTP 400
-    /// or 422), and [`SinqttError::InfluxDb`] for anything else.
+    /// or 422), [`SinqttError::InfluxDbTooLarge`] when the request was too large
+    /// (HTTP 413), and [`SinqttError::InfluxDb`] for anything else.
     pub async fn write_lines(&self, bucket: &str, lines: &[String]) -> Result<(), SinqttError> {
         if lines.is_empty() {
             return Ok(());
@@ -169,7 +184,7 @@ impl InfluxDBWriter {
                 info!("InfluxDB does not provide /api/v3/write_lp ({status}); using /api/v2/write");
                 self.api.store(API_V2, Ordering::Relaxed);
             } else {
-                let text = response.text().await.unwrap_or_default();
+                let text = error_detail(response).await;
                 if status == StatusCode::BAD_REQUEST
                     && let Some(rejected) = parse_partial_write(&text)
                 {
@@ -190,7 +205,7 @@ impl InfluxDBWriter {
         if status.is_success() {
             return Ok(());
         }
-        let text = response.text().await.unwrap_or_default();
+        let text = error_detail(response).await;
         Err(status_error(bucket, status, &text))
     }
 
@@ -212,7 +227,7 @@ impl InfluxDBWriter {
         body: Vec<u8>,
     ) -> Result<reqwest::Response, SinqttError> {
         request = request
-            .header("Authorization", format!("Token {}", self.token))
+            .header("Authorization", self.authorization.clone())
             .header("Content-Type", "text/plain; charset=utf-8");
         if self.enable_gzip {
             request = request.header("Content-Encoding", "gzip");
@@ -231,6 +246,19 @@ impl InfluxDBWriter {
     }
 }
 
+/// What an unsuccessful response says: where it redirects to, or its body.
+async fn error_detail(response: reqwest::Response) -> String {
+    if response.status().is_redirection()
+        && let Some(location) = response.headers().get(LOCATION)
+    {
+        return format!(
+            "the server redirects to {}",
+            String::from_utf8_lossy(location.as_bytes())
+        );
+    }
+    response.text().await.unwrap_or_default()
+}
+
 /// Map an unsuccessful HTTP status to an error, marking retryable ones.
 fn status_error(bucket: &str, status: StatusCode, body: &str) -> SinqttError {
     let message = format!(
@@ -241,6 +269,8 @@ fn status_error(bucket: &str, status: StatusCode, body: &str) -> SinqttError {
         SinqttError::InfluxDbUnavailable(message)
     } else if status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY {
         SinqttError::InfluxDbRejected(message)
+    } else if status == StatusCode::PAYLOAD_TOO_LARGE {
+        SinqttError::InfluxDbTooLarge(message)
     } else {
         SinqttError::InfluxDb(message)
     }
@@ -442,11 +472,12 @@ impl Point {
         let mut tag_pairs: Vec<_> = self.tags.iter().collect();
         tag_pairs.sort_by_key(|(k, _)| *k);
         for (key, value) in tag_pairs {
+            let value = escape_tag_value(value);
             if !value.is_empty() {
                 line.push(',');
                 line.push_str(&escape_tag_key(key));
                 line.push('=');
-                line.push_str(&escape_tag_value(value));
+                line.push_str(&value);
             }
         }
 
@@ -488,19 +519,28 @@ impl Point {
 ///
 /// Line breaks and tabs are always written as `\n`, `\r` and `\t` so that a
 /// value can never start a new line (which would inject another point).
+///
+/// Trailing backslashes are left out: line protocol cannot express them, and
+/// they would escape the separator that follows.
 fn escape(s: &str, special: &[char]) -> String {
+    let s = s.trim_end_matches('\\');
     let mut out = String::with_capacity(s.len());
+    // Number of backslashes directly before the current character.
+    let mut backslashes = 0;
     for c in s.chars() {
         match c {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if special.contains(&c) => {
-                out.push('\\');
+                // InfluxDB 3 reads `\\,` as a backslash and a separator, so
+                // backslashes before an escaped character are escaped too.
+                out.extend(std::iter::repeat_n('\\', backslashes + 1));
                 out.push(c);
             }
             c => out.push(c),
         }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
     }
     out
 }
@@ -677,6 +717,33 @@ mod tests {
     }
 
     #[test]
+    fn test_line_protocol_trailing_backslash_cannot_join_tags() {
+        // `a=x\,b=y` would store the single tag a = "x,b=y".
+        let point = Point::new(r"m\")
+            .tag("a", r"x\")
+            .tag(r"b\\", "y")
+            .tag("c", r"\")
+            .field(r"f\", FieldValue::Int(1));
+
+        assert_eq!(point.to_line_protocol(), "m,a=x,b=y f=1i");
+    }
+
+    #[test]
+    fn test_line_protocol_backslash_before_special_character() {
+        let line = |value: &str| {
+            Point::new("m")
+                .tag("a", value)
+                .field("v", FieldValue::Int(1))
+                .to_line_protocol()
+        };
+
+        assert_eq!(line(r"x\,b=y"), r"m,a=x\\\,b\=y v=1i");
+        assert_eq!(line(r"x\\ y"), r"m,a=x\\\\\ y v=1i");
+        // Other backslashes need no escaping.
+        assert_eq!(line(r"C:\dir\file"), r"m,a=C:\dir\file v=1i");
+    }
+
+    #[test]
     fn test_line_protocol_escape_equals_and_comma() {
         let point = Point::new("a,b")
             .tag("k=1", "v,2")
@@ -723,6 +790,7 @@ mod tests {
         let kind = |status| match status_error("b", status, "") {
             SinqttError::InfluxDbUnavailable(_) => "retry",
             SinqttError::InfluxDbRejected(_) => "rejected",
+            SinqttError::InfluxDbTooLarge(_) => "too large",
             _ => "other",
         };
         assert_eq!(kind(StatusCode::SERVICE_UNAVAILABLE), "retry");
@@ -732,7 +800,7 @@ mod tests {
         assert_eq!(kind(StatusCode::UNPROCESSABLE_ENTITY), "rejected");
         assert_eq!(kind(StatusCode::UNAUTHORIZED), "other");
         assert_eq!(kind(StatusCode::NOT_FOUND), "other");
-        assert_eq!(kind(StatusCode::PAYLOAD_TOO_LARGE), "other");
+        assert_eq!(kind(StatusCode::PAYLOAD_TOO_LARGE), "too large");
     }
 
     #[test]

@@ -1020,3 +1020,57 @@ points:
         _ => panic!("Expected Typed field spec"),
     }
 }
+
+// ============================================================================
+// InfluxDB connection settings that can never work
+// ============================================================================
+
+fn influxdb_config(host: &str, token: &str) -> Result<Config, ConfigError> {
+    let yaml = r#"
+mqtt:
+  host: localhost
+  port: 1883
+influxdb:
+  host: ${HOST}
+  token: ${TOKEN}
+  org: org
+  bucket: bucket
+points:
+  - measurement: test
+    topic: test/#
+    fields:
+      value: "$.payload"
+"#;
+    parse_config_with_env(yaml, |name| match name {
+        "HOST" => Some(host.to_string()),
+        "TOKEN" => Some(token.to_string()),
+        _ => None,
+    })
+}
+
+#[test]
+fn test_influxdb_token_with_line_break_rejected() {
+    // Typical for a token read from a file. The token itself is not shown.
+    let result = influxdb_config("localhost", "secret-token\n");
+    let Err(ConfigError::Validation(message)) = result else {
+        panic!("expected a validation error, got {result:?}");
+    };
+    assert!(message.contains("influxdb.token"), "{message}");
+    assert!(!message.contains("secret-token"), "{message}");
+}
+
+#[test]
+fn test_influxdb_host_must_form_a_url() {
+    for host in ["localhost", "10.0.0.1", "https://example.com/", "[::1]"] {
+        let result = influxdb_config(host, "token");
+        assert!(result.is_ok(), "{host}: {result:?}");
+    }
+    // The port has its own option.
+    for host in ["localhost:8181", "http://localhost:8181", "my host", "::1"] {
+        let result = influxdb_config(host, "token");
+        assert!(
+            matches!(result, Err(ConfigError::Validation(_))),
+            "{host}: {result:?}"
+        );
+    }
+}

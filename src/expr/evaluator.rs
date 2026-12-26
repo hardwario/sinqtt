@@ -317,6 +317,8 @@ mod tests {
         assert_close(eval_str("= log2(8)"), 3.0);
         assert_close(eval_str("= log(8, 2)"), 3.0);
         assert_close(eval_str("= ln(E)"), 1.0);
+        // The natural logarithm, as in mqtt2influxdb.
+        assert_close(eval_str("= log(E)"), 1.0);
         assert_close(eval_str("= exp(0)"), 1.0);
         assert_close(eval_str("= sin(PI / 2)"), 1.0);
         assert_close(eval_str("= cos(0) + tan(0)"), 1.0);
