@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
 ### Added
 
 - Docker images for `linux/amd64`, `linux/arm64` and `linux/arm/v7` at
@@ -14,6 +16,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Docker Compose example with Mosquitto and InfluxDB 3 Core in `examples/quickstart`.
 - sinqtt is on [crates.io](https://crates.io/crates/sinqtt), from 1.2.0:
   `cargo install --locked sinqtt`. Each release is published there automatically.
+
+### Changed
+
+- **A slow HTTP destination no longer holds up InfluxDB writes.** HTTP forwarding runs in the
+  background, one request at a time and in order. Before, every message waited for its HTTP
+  request, for up to 30 seconds, and a destination that did not answer stopped the bridge.
+  Up to 10 000 requests are queued; beyond that new ones are dropped, with a warning.
+- An InfluxDB host and port that do not form a valid URL are reported by `--test`, and not
+  only when the bridge starts.
+- Requires Rust 1.101 or newer to build from source.
+- All dependencies are updated to their latest versions.
+
+### Fixed
+
+- Batches larger than InfluxDB accepts (HTTP 413) were dropped as a whole, up to 5000 points
+  at a time. They are now split into smaller requests. InfluxDB 3 accepts 10 MB per request
+  by default, but nginx in front of it only 1 MB, which the points collected during an outage
+  can exceed.
+- Writes to a server that redirects them, for example from HTTP to HTTPS or to the login page
+  of a proxy, could be lost while the log reported them as written. The redirect is now
+  logged as an error with its target. Only redirects that repeat the write (HTTP 307 and 308)
+  are followed.
+- A tag value ending with a backslash merged with the next tag, or made InfluxDB reject the
+  point. Backslashes at the end of measurements, tag values, and tag and field names are now
+  left out, because line protocol cannot express them. A backslash before a comma, a space
+  or an equals sign is escaped, which InfluxDB 3 requires (InfluxDB 2 stores two backslashes
+  for it).
+- An InfluxDB token containing a line break, typically read from a file, was treated as an
+  outage and retried forever. It is now a configuration error.
+- The README said that `log(x)` is the base 10 logarithm. It is the natural logarithm, as in
+  mqtt2influxdb; use `log10(x)` for base 10.
 
 ## [1.2.0] - 2026-12-13
 
@@ -109,6 +142,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Initial release: an MQTT to InfluxDB v3 bridge, compatible with the configuration of the
 Python `mqtt2influxdb`.
 
+[1.3.0]: https://github.com/hardwario/sinqtt/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/hardwario/sinqtt/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/hardwario/sinqtt/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/hardwario/sinqtt/releases/tag/v1.0.1
