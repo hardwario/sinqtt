@@ -8,7 +8,7 @@
 
 # Picks the binary for the target platform. It runs on the build platform, so building
 # for other architectures needs no emulation.
-FROM --platform=$BUILDPLATFORM busybox:1 AS select
+FROM --platform=$BUILDPLATFORM busybox:1@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 AS select
 ARG TARGETARCH
 ARG TARGETVARIANT
 COPY dist/ /dist/
@@ -21,7 +21,8 @@ RUN case "$TARGETARCH$TARGETVARIANT" in \
     && cp "/dist/sinqtt-linux-$arch" /sinqtt \
     && chmod 0755 /sinqtt
 
-# The binaries need glibc; distroless/cc has it, CA certificates, and nothing else.
+# The binaries need glibc; distroless/cc has it, CA certificates, and nothing else. It is not
+# pinned, so that the monthly build of the image gets its security fixes.
 FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=select /sinqtt /usr/local/bin/sinqtt
 ENTRYPOINT ["/usr/local/bin/sinqtt"]
