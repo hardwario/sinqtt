@@ -1,0 +1,384 @@
+//! Tests of the sinqtt binary with an MQTT broker and a mock `InfluxDB` server.
+//!
+//! Those with a real broker need Mosquitto (`mosquitto` and `mosquitto_pub`), so they run
+//! only on request: `cargo test --test broker_tests -- --ignored`
+
+mod common;
+
+use common::MockServer;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Wait until the condition is true.
+async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < TIMEOUT, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    listener.local_addr().expect("local address").port()
+}
+
+/// A Mosquitto process on a free port.
+struct Broker {
+    process: Child,
+    port: u16,
+    dir: TempDir,
+}
+
+impl Broker {
+    async fn start() -> Self {
+        let port = free_port().await;
+        let dir = TempDir::new().expect("directory");
+        let process = Self::spawn(&dir, port).await;
+        Self { process, port, dir }
+    }
+
+    async fn spawn(dir: &TempDir, port: u16) -> Child {
+        let config = dir.path().join("mosquitto.conf");
+        std::fs::write(
+            &config,
+            format!("listener {port} 127.0.0.1\nallow_anonymous true\n"),
+        )
+        .expect("configuration");
+        let process = Command::new("mosquitto")
+            .arg("-c")
+            .arg(config)
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("mosquitto is installed");
+        wait_until("Mosquitto starts", || {
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+        })
+        .await;
+        process
+    }
+
+    /// Stop the broker and start it again. It forgets all sessions.
+    async fn restart(&mut self) {
+        self.stop();
+        self.process = Self::spawn(&self.dir, self.port).await;
+    }
+
+    fn stop(&mut self) {
+        self.process.kill().expect("Mosquitto runs");
+        self.process.wait().expect("Mosquitto ends");
+    }
+
+    fn publish(&self, topic: &str, payload: &[u8], retain: bool) {
+        let mut command = Command::new("mosquitto_pub");
+        command
+            .args(["-h", "127.0.0.1", "-q", "1", "-s", "-t", topic])
+            .args(["-p", &self.port.to_string()])
+            .stdin(Stdio::piped());
+        if retain {
+            command.arg("-r");
+        }
+        let mut process = command.spawn().expect("mosquitto_pub is installed");
+        process
+            .stdin
+            .take()
+            .expect("standard input")
+            .write_all(payload)
+            .expect("payload");
+        assert!(process.wait().expect("mosquitto_pub ends").success());
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        // Fails only if the process has already ended.
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// A running sinqtt.
+struct Bridge {
+    process: Child,
+    log: PathBuf,
+    _dir: TempDir,
+}
+
+impl Bridge {
+    /// Start sinqtt with a point for each topic filter, whose measurement is `m0`, `m1`...
+    fn start(broker_port: u16, influxdb: &MockServer, mqtt: &str, topics: &[&str]) -> Self {
+        let dir = TempDir::new().expect("directory");
+        let points: String = topics
+            .iter()
+            .enumerate()
+            .map(|(i, topic)| {
+                format!("  - {{measurement: m{i}, topic: {topic}, fields: {{v: $.payload}}}}\n")
+            })
+            .collect();
+        let config = dir.path().join("config.yml");
+        std::fs::write(
+            &config,
+            format!(
+                "mqtt:\n  host: 127.0.0.1\n  port: {broker_port}\n{mqtt}\n\
+                 influxdb: {{host: 127.0.0.1, port: {}, token: t, org: o, bucket: b}}\n\
+                 points:\n{points}",
+                influxdb.port
+            ),
+        )
+        .expect("configuration");
+        let log = dir.path().join("log");
+        let process = Command::new(env!("CARGO_BIN_EXE_sinqtt"))
+            .arg("--debug")
+            .arg("-c")
+            .arg(config)
+            .env_remove("RUST_LOG")
+            .stderr(File::create(&log).expect("log"))
+            .spawn()
+            .expect("sinqtt starts");
+        Self {
+            process,
+            log,
+            _dir: dir,
+        }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).expect("log")
+    }
+
+    /// Wait until the log contains the text a number of times.
+    async fn wait_for_log(&self, text: &str, count: usize) {
+        let start = Instant::now();
+        while self.log().matches(text).count() < count {
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "{count} x '{text}' not in the log:\n{}",
+                self.log()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_until_subscribed(&self, connections: usize) {
+        self.wait_for_log("Subscription acknowledged", connections)
+            .await;
+    }
+
+    /// Stop with SIGTERM, which writes everything received so far. Returns the log.
+    async fn stop(mut self) -> String {
+        let pid = self.process.id().to_string();
+        let killed = Command::new("kill").arg(&pid).status().expect("kill");
+        assert!(killed.success());
+        let process = &mut self.process;
+        wait_until("sinqtt stops", || {
+            process.try_wait().expect("status").is_some()
+        })
+        .await;
+        self.log()
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        // Fails only if the process has already ended.
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+async fn influxdb() -> MockServer {
+    MockServer::start(|_| (204, String::new())).await
+}
+
+/// All lines written so far without their timestamps, sorted.
+fn written(influxdb: &MockServer) -> Vec<String> {
+    let mut lines: Vec<String> = influxdb
+        .requests()
+        .iter()
+        .flat_map(|request| request.body.lines())
+        .filter_map(|line| line.rsplit_once(' '))
+        .map(|(line, _timestamp)| line.to_string())
+        .collect();
+    lines.sort();
+    lines
+}
+
+#[tokio::test]
+#[ignore = "needs Mosquitto"]
+async fn test_overlapping_filters_store_each_point_once() {
+    let broker = Broker::start().await;
+    let influxdb = influxdb().await;
+    let bridge = Bridge::start(
+        broker.port,
+        &influxdb,
+        "",
+        &["a/#", "a/+/t", "+/x/#", "a/b/t"],
+    );
+    bridge.wait_until_subscribed(2).await;
+
+    broker.publish("a/b/t", b"1", false);
+    broker.publish("a/x/t", b"2", false);
+    broker.publish("c/x", b"3", false);
+    bridge.stop().await;
+
+    assert_eq!(
+        written(&influxdb),
+        [
+            "m0 v=1i", "m0 v=2i", "m1 v=1i", "m1 v=2i", "m2 v=2i", "m2 v=3i", "m3 v=1i"
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Mosquitto"]
+async fn test_large_retained_message_does_not_stop_the_bridge() {
+    let broker = Broker::start().await;
+    let influxdb = influxdb().await;
+    // Over the limit of sinqtt, but under the default one of Mosquitto (2 MB).
+    broker.publish("a/firmware", &vec![b'x'; 1_500_000], true);
+    let bridge = Bridge::start(broker.port, &influxdb, "", &["a/#"]);
+    bridge
+        .wait_for_log("Skipped a message of 1500000 bytes on topic a/firmware", 1)
+        .await;
+
+    broker.publish("a/t", b"1", false);
+    let log = bridge.stop().await;
+
+    assert_eq!(written(&influxdb), ["m0 v=1i"]);
+    assert!(!log.contains("connection error"), "{log}");
+}
+
+#[tokio::test]
+#[ignore = "needs Mosquitto"]
+async fn test_client_id_keeps_messages_sent_during_a_restart() {
+    let broker = Broker::start().await;
+    let influxdb = influxdb().await;
+    // Overlapping filters, so that both connections have to keep their session.
+    let topics = ["a/#", "+/t"];
+    let start = || Bridge::start(broker.port, &influxdb, "  client_id: gateway", &topics);
+
+    let bridge = start();
+    bridge.wait_until_subscribed(2).await;
+    bridge.stop().await;
+    broker.publish("a/t", b"1", false);
+    let bridge = start();
+    bridge.wait_until_subscribed(2).await;
+    broker.publish("a/t", b"2", false);
+    bridge.stop().await;
+
+    assert_eq!(
+        written(&influxdb),
+        ["m0 v=1i", "m0 v=2i", "m1 v=1i", "m1 v=2i"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Mosquitto"]
+async fn test_retained_messages_can_be_skipped() {
+    let broker = Broker::start().await;
+    broker.publish("a/t", b"1", true);
+    for (option, expected) in [
+        ("", vec!["m0 v=1i", "m0 v=2i"]),
+        ("  skip_retained: true", vec!["m0 v=2i"]),
+    ] {
+        let influxdb = influxdb().await;
+        let bridge = Bridge::start(broker.port, &influxdb, option, &["a/#"]);
+        bridge.wait_until_subscribed(1).await;
+        broker.publish("a/t", b"2", false);
+        bridge.stop().await;
+        assert_eq!(written(&influxdb), expected, "{option}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Mosquitto"]
+async fn test_shared_subscription_divides_messages() {
+    let broker = Broker::start().await;
+    let influxdb = influxdb().await;
+    let start = || Bridge::start(broker.port, &influxdb, "", &["$share/group/a/+"]);
+    let bridges = [start(), start()];
+    for bridge in &bridges {
+        bridge.wait_until_subscribed(1).await;
+    }
+
+    for i in 10..30 {
+        broker.publish("a/t", i.to_string().as_bytes(), false);
+    }
+    for bridge in bridges {
+        let log = bridge.stop().await;
+        assert!(log.contains("Queued for InfluxDB"), "both have a share");
+    }
+
+    let expected: Vec<String> = (10..30).map(|i| format!("m0 v={i}i")).collect();
+    assert_eq!(written(&influxdb), expected);
+}
+
+#[tokio::test]
+#[ignore = "needs Mosquitto"]
+async fn test_reconnects_and_subscribes_again() {
+    let mut broker = Broker::start().await;
+    let influxdb = influxdb().await;
+    let bridge = Bridge::start(broker.port, &influxdb, "  client_id: gateway", &["a/#"]);
+    bridge.wait_until_subscribed(1).await;
+
+    // The broker loses the session, so the subscriptions have to be sent again.
+    broker.restart().await;
+    bridge.wait_until_subscribed(2).await;
+    broker.publish("a/t", b"1", false);
+    bridge.stop().await;
+
+    assert_eq!(written(&influxdb), ["m0 v=1i"]);
+}
+
+/// A broker that accepts one connection and refuses the subscriptions given by index.
+async fn refusing_broker(refused: &'static [usize], subscriptions: usize) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("local address").port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("connection");
+        let mut packet = [0; 1024];
+        let read = stream.read(&mut packet).await.expect("CONNECT");
+        assert!(read > 0 && packet[0] == 0x10);
+        stream.write_all(&[0x20, 2, 0, 0]).await.expect("CONNACK");
+        let read = stream.read(&mut packet).await.expect("SUBSCRIBE");
+        assert!(read > 3 && packet[0] == 0x82 && packet[1] < 0x80);
+        let mut suback = vec![
+            0x90,
+            u8::try_from(2 + subscriptions).expect("few subscriptions"),
+            packet[2],
+            packet[3],
+        ];
+        suback.extend((0..subscriptions).map(|i| if refused.contains(&i) { 0x80 } else { 1 }));
+        stream.write_all(&suback).await.expect("SUBACK");
+        // Keep the connection open until the client ends it.
+        while stream.read(&mut packet).await.is_ok_and(|read| read > 0) {}
+    });
+    port
+}
+
+#[tokio::test]
+async fn test_refused_subscriptions_are_named() {
+    let influxdb = influxdb().await;
+    let port = refusing_broker(&[2], 3).await;
+    let bridge = Bridge::start(port, &influxdb, "", &["a/#", "secret/#", "c/#"]);
+    bridge
+        .wait_for_log("The broker refused 1 of 3 subscriptions: secret/#", 1)
+        .await;
+
+    let port = refusing_broker(&[0, 1], 2).await;
+    let bridge = Bridge::start(port, &influxdb, "", &["a/#", "b/#"]);
+    bridge
+        .wait_for_log(
+            "The broker refused all subscriptions, so no messages will arrive: a/#, b/#",
+            1,
+        )
+        .await;
+}

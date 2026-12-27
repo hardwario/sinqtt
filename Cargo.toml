@@ -18,7 +18,6 @@ exclude = [
     "AGENTS.md",
     "bench/",
     "clippy.toml",
-    "Cross.toml",
     "Dockerfile",
     "examples/",
 ]
@@ -33,6 +32,7 @@ tls = []
 # MQTT client (TLS via rustls)
 rumqttc = "0.25"
 rustls = "0.23"
+rustls-platform-verifier = "0.7"
 
 # JSONPath
 jsonpath-rust = "1.0"
@@ -40,6 +40,7 @@ jsonpath-rust = "1.0"
 # Configuration
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_path_to_error = "0.1"
 serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize"] }
 
 # Async runtime
@@ -50,7 +51,8 @@ tokio-util = "0.7"
 clap = { version = "4.6", features = ["derive"] }
 
 # HTTP (InfluxDB writes and HTTP forwarding)
-reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
+form_urlencoded = "1.2"
+reqwest = { version = "0.13", default-features = false, features = ["query", "rustls"] }
 
 # Scheduling
 croner = { version = "5.1", default-features = false, features = ["std", "jiff"] }
@@ -70,6 +72,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 assert_cmd = "2.2"
 predicates = "3.1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3.27"
 tokio = { version = "1.55", features = ["io-util", "net"] }
 

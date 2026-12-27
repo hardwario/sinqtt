@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- **The time of a point can come from the payload.** If your messages are JSON objects with a
+  number called `timestamp`, their points now get this time, as in mqtt2influxdb. Set
+  `timestamp: received` for a point to keep the time of receipt.
+- `--test` and the start now refuse some configurations that never worked: `mqtt.host` with a
+  scheme or a port, TLS files without a usable certificate or key, schedules that never match,
+  and malformed JSONPaths that start with `$[`.
+
+### Added
+
+- `mqtt.client_id`: a fixed client ID with a persistent session. The broker then keeps the
+  messages sent while sinqtt is not connected, for example during an update.
+- `mqtt.skip_retained` ignores retained messages, which were stored as new readings after each
+  start and reconnection. `$.retain` tells whether a message is a retained one.
+- `qos` for each point (0, 1 or 2; the default is still 1).
+- `timestamp` for each point: `payload` (default) or `received`.
+- `http.format: form` sends form data like mqtt2influxdb. The default is still JSON.
+  `http.action` can also be `get`, `delete` or `head`.
+- `$.payload_binary` (`raw`, `hex` and `size`) for payloads that are not text.
+- Names with hyphens need no quotes in JSONPaths: `$.payload.co2-level`.
+- TLS with only a client certificate: without `cafile`, the certificate of the broker is checked
+  with the operating system's trust store.
+- `influxdb.host` can include a port and a path, for servers behind a reverse proxy.
+- The release binaries have attestations: `gh attestation verify` checks that a binary was built
+  by the release workflow of this repository.
+
+### Changed
+
+- **Points are dropped only if their data is wrong.** Before, an expired token (HTTP 401), a
+  missing bucket (404), a slow request (408) and other unexpected answers dropped the batch. The
+  points are now kept and tried again, so the problem can be corrected while sinqtt runs.
+- Only HTTP 204 counts as a successful write, which is what InfluxDB answers. A web page with
+  HTTP 200, such as the login page of a proxy, is now an error.
+- Each bucket is written on its own, so a problem with one no longer holds up the others.
+- The points waiting for InfluxDB are limited to 50 MB, besides 100 000 points, and the HTTP
+  forwards to 10 MB, besides 10 000 requests.
+- Messages with a payload over 1 MiB are skipped with a warning.
+- Errors in the configuration say where they are, for example `points[2].fields.temperature`.
+- The log no longer shows the address of the HTTP destination, only its host.
+- The image of the newest release is built again each month with an updated base image.
+  Publishing the image of an older release does not move `latest` and the other tags back.
+- The library interface of the crate is declared as not stable, and it changed in many places.
+
+### Fixed
+
+- **The Linux binaries did not start on Debian 12, Ubuntu 22.04, RHEL 9 or Raspberry Pi OS
+  Bookworm** (`version 'GLIBC_2.38' not found`). This affected versions 1.1.0 to 1.3.0. They now
+  need only glibc 2.28, and each release checks this by starting them on such a system.
+- One retained message over 1 MiB ended the connection to the broker again and again, so no other
+  messages arrived either.
+- Points were stored twice or more when the topic filters of several points overlapped.
+- A batch that always failed, for example because a proxy or a slow connection timed out, was
+  sent again at the same size forever and held up all writes. Batches now get smaller until
+  they pass.
+- A `NaN` or `Infinity` in a JSON payload discarded all values of the message. Now only this value
+  is missing. The warning about a message without values says if the payload is not valid JSON.
+- Messages of shared subscriptions (`$share/...`) were received and then discarded.
+- With InfluxDB 2, a field type conflict was logged as if the whole batch had been lost, although
+  the other points were stored. Lines that cannot be parsed are now left out at once, instead of
+  searching for each with two more requests.
+- The log names the subscriptions that the broker refused, and says so clearly if it refused all.
+- A path in `influxdb.host` sent the writes to the wrong port.
+- A measurement starting with `#` was lost without an error, because InfluxDB takes the line for a
+  comment. sinqtt now logs a warning.
+- A schedule that matches rarely took milliseconds to check for each message.
+
 ## [1.3.0] - 2026-12-26
 
 ### Added

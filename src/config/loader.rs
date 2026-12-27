@@ -57,7 +57,14 @@ where
 
     let value: Value = serde_saphyr::from_str(yaml)?;
     let expanded = expand_env_vars_recursive(value, &lookup)?;
-    let config: Config = serde_json::from_value(expanded)?;
+    let config: Config = serde_path_to_error::deserialize(expanded).map_err(|e| {
+        // The path says where the mistake is, such as `points[2].fields.temperature`.
+        let message = match e.path().to_string() {
+            path if path == "." => e.inner().to_string(),
+            path => format!("{path}: {}", e.inner()),
+        };
+        <serde_json::Error as serde::de::Error>::custom(message)
+    })?;
 
     validate_config(&config)?;
 

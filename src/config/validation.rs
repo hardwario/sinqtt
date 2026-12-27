@@ -1,15 +1,12 @@
 //! Configuration validation.
 
-use super::types::{Config, FIELD_TYPES, FieldSpec, PointConfig};
+use super::types::{Config, FIELD_TYPES, FieldSpec, MqttConfig, PointConfig};
+use crate::bridge::{HttpAction, is_jsonpath, parse_path, split_shared};
 use crate::error::ConfigError;
 use crate::expr::Expression;
 use croner::Cron;
 use croner::parser::{CronParser, Seconds, Year};
-use jsonpath_rust::parser::parse_json_path;
 use std::path::Path;
-
-/// HTTP methods supported for forwarding.
-const HTTP_ACTIONS: &[&str] = &["post", "put", "patch"];
 
 /// Validate the configuration.
 ///
@@ -20,12 +17,12 @@ const HTTP_ACTIONS: &[&str] = &["post", "put", "patch"];
 ///
 /// Returns the first problem found.
 pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
-    validate_mqtt(config)?;
+    validate_mqtt(&config.mqtt)?;
     validate_influxdb(config)?;
     validate_http(config)?;
 
     if let Some(b64) = &config.base64decode {
-        if !b64.source.contains("$.") {
+        if !is_jsonpath(&b64.source) {
             return Err(ConfigError::Validation(format!(
                 "base64decode.source must be a JSONPath (e.g. $.payload.data), got '{}'",
                 b64.source
@@ -48,9 +45,16 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_mqtt(config: &Config) -> Result<(), ConfigError> {
-    let mqtt = &config.mqtt;
+fn validate_mqtt(mqtt: &MqttConfig) -> Result<(), ConfigError> {
     require_non_empty(&mqtt.host, "MQTT host")?;
+    let colons = mqtt.host.matches(':').count();
+    // An IPv6 address has more than one colon.
+    if colons == 1 || mqtt.host.contains(['/', ' ']) {
+        return Err(ConfigError::Validation(format!(
+            "mqtt.host must be only a host name or an address, without a scheme or port, got '{}'",
+            mqtt.host
+        )));
+    }
 
     for file in [&mqtt.cafile, &mqtt.certfile, &mqtt.keyfile]
         .into_iter()
@@ -64,13 +68,11 @@ fn validate_mqtt(config: &Config) -> Result<(), ConfigError> {
             "MQTT certfile and keyfile must be set together".into(),
         ));
     }
-    if mqtt.certfile.is_some() && mqtt.cafile.is_none() {
-        return Err(ConfigError::Validation(
-            "MQTT certfile/keyfile require cafile (TLS is enabled by cafile)".into(),
-        ));
-    }
 
-    Ok(())
+    // The files exist, but can they be used?
+    crate::tls::client_config(mqtt)
+        .map(|_| ())
+        .map_err(|e| ConfigError::Validation(format!("mqtt: {e}")))
 }
 
 fn validate_influxdb(config: &Config) -> Result<(), ConfigError> {
@@ -89,23 +91,16 @@ fn validate_http(config: &Config) -> Result<(), ConfigError> {
         return Ok(());
     };
 
-    let url = reqwest::Url::parse(&http.destination).map_err(|e| {
-        ConfigError::Validation(format!(
-            "http.destination '{}' is not a valid URL: {e}",
-            http.destination
-        ))
-    })?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(ConfigError::Validation(format!(
-            "http.destination must use http or https, got '{}'",
-            url.scheme()
-        )));
-    }
+    http.destination_url()?;
 
-    if !HTTP_ACTIONS.contains(&http.action.to_ascii_lowercase().as_str()) {
+    if http.action.parse::<HttpAction>().is_err() {
+        let actions: Vec<String> = HttpAction::ALL
+            .iter()
+            .map(|action| action.as_str().to_lowercase())
+            .collect();
         return Err(ConfigError::Validation(format!(
             "http.action must be one of {}, got '{}'",
-            HTTP_ACTIONS.join(", "),
+            actions.join(", "),
             http.action
         )));
     }
@@ -149,6 +144,16 @@ fn validate_point(index: usize, point: &PointConfig) -> Result<(), ConfigError> 
             point.topic
         ))));
     }
+    if point.topic.starts_with("$share") {
+        // `split_shared` finds no group if there is no filter after it.
+        let (group, filter) = split_shared(&point.topic);
+        if group.is_none_or(|group| group.is_empty() || group.contains('+')) || filter.is_empty() {
+            return Err(with_context(ConfigError::Validation(format!(
+                "invalid shared subscription '{}' (expected $share/<group>/<topic filter>)",
+                point.topic
+            ))));
+        }
+    }
 
     if point.fields.is_empty() {
         return Err(ConfigError::Validation(format!(
@@ -182,20 +187,28 @@ fn validate_point(index: usize, point: &PointConfig) -> Result<(), ConfigError> 
     }
 
     if let Some(schedule) = &point.schedule {
-        parse_cron_schedule(schedule).map_err(with_context)?;
+        let cron = parse_cron_schedule(schedule).map_err(with_context)?;
+        // Searched from a fixed date, so that a schedule for one year does not become an
+        // error when the year is over.
+        let start = jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0);
+        if cron.find_next_occurrence(&start, true).is_err() {
+            return Err(with_context(ConfigError::InvalidCron(format!(
+                "'{schedule}' never occurs"
+            ))));
+        }
     }
 
     Ok(())
 }
 
-/// Validate a value spec: an expression (`= ...`), a JSONPath (contains `$.`)
-/// or a literal.
+/// Validate a value spec: an expression (`= ...`), a JSONPath (contains `$.` or starts
+/// with `$[`) or a literal.
 fn validate_value_spec(spec: &str) -> Result<(), ConfigError> {
     if spec.starts_with('=') {
         Expression::parse(spec)
             .map(|_| ())
             .map_err(|e| ConfigError::InvalidExpression(format!("'{spec}': {e}")))
-    } else if spec.contains("$.") {
+    } else if is_jsonpath(spec) {
         validate_jsonpath(spec)
     } else {
         Ok(())
@@ -208,7 +221,7 @@ fn validate_value_spec(spec: &str) -> Result<(), ConfigError> {
 ///
 /// Returns [`ConfigError::InvalidJsonPath`] if the path cannot be parsed.
 pub fn validate_jsonpath(path: &str) -> Result<(), ConfigError> {
-    parse_json_path(path)
+    parse_path(path)
         .map(|_| ())
         .map_err(|e| ConfigError::InvalidJsonPath(format!("{path}: {e}")))
 }
@@ -299,6 +312,9 @@ mod tests {
         assert!(validate_value_spec("literal").is_ok());
         assert!(validate_value_spec("$.payload.temp").is_ok());
         assert!(validate_value_spec("$.payload['pm2.5']").is_ok());
+        assert!(validate_value_spec("$.payload.co2-level").is_ok());
+        assert!(validate_value_spec("$['payload']['x']").is_ok());
+        assert!(validate_value_spec("$['payload'").is_err());
         assert!(validate_value_spec("= $.payload * 2").is_ok());
         assert!(validate_value_spec("$.payload[[").is_err());
         assert!(validate_value_spec("= 1 + ((").is_err());

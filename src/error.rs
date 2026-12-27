@@ -23,6 +23,7 @@ pub fn error_chain(error: &dyn std::error::Error) -> String {
 
 /// Top-level error type for sinqtt.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum SinqttError {
     #[error("Configuration error: {0}")]
     Config(#[from] ConfigError),
@@ -36,6 +37,8 @@ pub enum SinqttError {
     #[error("TLS error: {0}")]
     Tls(String),
 
+    /// The server did not answer like an `InfluxDB` that accepts the write, for example
+    /// because of a wrong token or address. The data itself can be right.
     #[error("InfluxDB error: {0}")]
     InfluxDb(String),
 
@@ -74,6 +77,7 @@ impl From<rumqttc::ConnectionError> for SinqttError {
 
 /// Configuration parsing and validation errors.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum ConfigError {
     #[error("YAML parse error: {0}")]
     YamlParse(String),
@@ -111,6 +115,7 @@ impl From<serde_saphyr::Error> for ConfigError {
 
 /// Expression parsing and evaluation errors.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum ExpressionError {
     #[error("Invalid expression: {0}")]
     Parse(String),

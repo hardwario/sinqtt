@@ -1,21 +1,20 @@
 //! sinqtt - MQTT to `InfluxDB` v3 bridge with flexible JSONPath transformation.
 
 use clap::Parser;
-use serde_json::Value;
 use sinqtt::bridge::{
-    BatchWriter, CompiledPoint, HttpForwarder, InfluxDBWriter, MAX_BUFFERED_LINES,
-    MessageProcessor, MqttHandler, MqttMessage, ParsedMessage, WriteBuffer,
+    BatchWriter, CompiledPoint, ForwardQueue, HttpForwarder, InfluxDBWriter, MAX_BUFFERED_BYTES,
+    MAX_BUFFERED_LINES, MessageProcessor, MqttHandler, MqttMessage, ParsedMessage, ReceiveClock,
+    SubscriptionPlan, WriteBuffer, forward_queue,
 };
 use sinqtt::cli::Args;
 use sinqtt::error::SinqttError;
 use sinqtt::{Config, load_config};
-use std::cell::Cell;
-use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -25,10 +24,12 @@ const DAEMON_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// How long to keep processing and writing queued data after the MQTT
 /// connection has ended.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-/// Number of received MQTT messages queued for processing.
-const QUEUE_CAPACITY: usize = 1_000;
-/// Number of HTTP forwards queued while the destination is slow.
+/// Number of received MQTT messages queued for processing. Processing keeps up with MQTT, so
+/// this is only for bursts. Each message can take 1 MiB of memory.
+const QUEUE_CAPACITY: usize = 64;
+/// Number and total size of HTTP forwards queued while the destination is slow.
 const HTTP_QUEUE_CAPACITY: usize = 10_000;
+const HTTP_QUEUE_BYTES: usize = 10_000_000;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -54,12 +55,9 @@ async fn main() -> ExitCode {
         "MQTT broker: {}:{} (TLS: {})",
         config.mqtt.host,
         config.mqtt.port,
-        config.mqtt.cafile.is_some()
+        config.mqtt.uses_tls()
     );
-    info!(
-        "InfluxDB: {}:{}",
-        config.influxdb.host, config.influxdb.port
-    );
+    info!("InfluxDB: {}", config.influxdb.address());
     info!("Points configured: {}", config.points.len());
 
     let cancel = CancellationToken::new();
@@ -141,30 +139,41 @@ async fn shutdown_signal() {
 
 /// Connect to MQTT and process messages until cancelled or the connection fails.
 async fn run_bridge(config: &Config, cancel: CancellationToken) -> Result<(), SinqttError> {
-    // Unique topic filters, sorted for deterministic subscription order.
-    let topics: Vec<String> = config
-        .points
+    let plan = SubscriptionPlan::new(config.points.iter().map(|p| (p.topic.as_str(), p.qos)));
+    if plan.connections().len() > 1 {
+        info!(
+            "Some topic filters overlap: using {} MQTT connections, so that no message is stored twice",
+            plan.connections().len()
+        );
+    }
+    let clock = ReceiveClock::default();
+    let mqtt = plan
+        .connections()
         .iter()
-        .map(|p| p.topic.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    info!("Subscribing to {} unique topics", topics.len());
+        .enumerate()
+        .map(|(index, subscriptions)| {
+            MqttHandler::new(&config.mqtt, index, subscriptions.clone(), clock.clone())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
-    let mqtt = MqttHandler::new(&config.mqtt, topics)?;
-    let buffer = Arc::new(WriteBuffer::new(MAX_BUFFERED_LINES));
+    let buffer = Arc::new(WriteBuffer::new(MAX_BUFFERED_LINES, MAX_BUFFERED_BYTES));
     let writer = BatchWriter::new(InfluxDBWriter::new(&config.influxdb)?, Arc::clone(&buffer));
     let forwarder = config.http.as_ref().map(HttpForwarder::new).transpose()?;
     if forwarder.is_some() {
         info!("HTTP forwarding enabled");
     }
-    let (forward_tx, forward_rx) = mpsc::channel(HTTP_QUEUE_CAPACITY);
-    let forwards = forwarder.is_some().then(|| ForwardQueue::new(forward_tx));
-    let pipeline = Pipeline::new(config, Arc::clone(&buffer), forwards);
+    let format = config
+        .http
+        .as_ref()
+        .map(|http| http.format)
+        .unwrap_or_default();
+    let (forwards, forward_rx) = forward_queue(format, HTTP_QUEUE_CAPACITY, HTTP_QUEUE_BYTES);
+    let forwards = forwarder.is_some().then_some(forwards);
+    let pipeline = Pipeline::new(config, &plan, Arc::clone(&buffer), forwards);
 
     let (tx, mut rx) = mpsc::channel::<MqttMessage>(QUEUE_CAPACITY);
     let processing = tokio::spawn(async move {
-        // Runs until the MQTT handler drops the sender, then drains the queue.
+        // Runs until all MQTT handlers drop the sender, then drains the queue.
         while let Some(msg) = rx.recv().await {
             pipeline.process_message(&msg);
         }
@@ -181,7 +190,7 @@ async fn run_bridge(config: &Config, cancel: CancellationToken) -> Result<(), Si
     let abort_forwarding = forwarding.abort_handle();
 
     info!("Bridge started, waiting for messages...");
-    let result = mqtt.run(tx, cancel).await;
+    let result = run_connections(mqtt, tx, &cancel).await;
 
     let drain = async {
         if let Err(e) = processing.await {
@@ -215,6 +224,32 @@ async fn run_bridge(config: &Config, cancel: CancellationToken) -> Result<(), Si
     result
 }
 
+/// Run all MQTT connections until they are cancelled. If one of them cannot be established,
+/// the others end too and the error is returned.
+async fn run_connections(
+    handlers: Vec<MqttHandler>,
+    tx: mpsc::Sender<MqttMessage>,
+    cancel: &CancellationToken,
+) -> Result<(), SinqttError> {
+    let stop = cancel.child_token();
+    let mut connections = JoinSet::new();
+    for handler in handlers {
+        connections.spawn(handler.run(tx.clone(), stop.clone()));
+    }
+    drop(tx);
+
+    let mut result = Ok(());
+    while let Some(finished) = connections.join_next().await {
+        stop.cancel();
+        match finished {
+            Ok(Err(e)) if result.is_ok() => result = Err(e),
+            Ok(_) => {}
+            Err(e) => error!("MQTT handler failed: {e}"),
+        }
+    }
+    result
+}
+
 /// Turns MQTT messages into `InfluxDB` writes and HTTP forwards.
 struct Pipeline {
     processor: MessageProcessor,
@@ -223,12 +258,17 @@ struct Pipeline {
     /// Set if HTTP forwarding is configured.
     http: Option<ForwardQueue>,
     /// The configured points, with their specs parsed once here rather than
-    /// for every message.
-    points: Vec<CompiledPoint>,
+    /// for every message, and the connection that receives their messages.
+    points: Vec<(usize, CompiledPoint)>,
 }
 
 impl Pipeline {
-    fn new(config: &Config, buffer: Arc<WriteBuffer>, http: Option<ForwardQueue>) -> Self {
+    fn new(
+        config: &Config,
+        plan: &SubscriptionPlan,
+        buffer: Arc<WriteBuffer>,
+        http: Option<ForwardQueue>,
+    ) -> Self {
         Self {
             processor: MessageProcessor::new(config.base64decode.clone()),
             buffer,
@@ -237,8 +277,11 @@ impl Pipeline {
             points: config
                 .points
                 .iter()
-                .cloned()
-                .map(CompiledPoint::new)
+                .filter_map(|point| {
+                    // The plan was made from the same points, so none is left out.
+                    let connection = plan.connection_for(&point.topic)?;
+                    Some((connection, CompiledPoint::new(point.clone())))
+                })
                 .collect(),
         }
     }
@@ -251,6 +294,9 @@ impl Pipeline {
         let matching: Vec<&CompiledPoint> = self
             .points
             .iter()
+            // If filters overlap, the other connection has its own copy of the message.
+            .filter(|(connection, _)| *connection == msg.connection)
+            .map(|(_, point)| point)
             .filter(|point| {
                 self.processor
                     .topic_matches(&point.config().topic, &msg.topic)
@@ -271,17 +317,9 @@ impl Pipeline {
             return;
         }
 
-        let parsed = match self
+        let parsed = self
             .processor
-            .parse_message(&msg.topic, &msg.payload, msg.qos)
-        {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                warn!("Failed to parse message on {}: {}", msg.topic, e);
-                return;
-            }
-        };
-
+            .parse(&msg.topic, &msg.payload, msg.qos, msg.retain);
         for point in matching {
             self.process_point(point, &parsed, msg.received_at);
         }
@@ -296,7 +334,8 @@ impl Pipeline {
         let Some(point) = compiled.build(parsed) else {
             return;
         };
-        let line = point.timestamp_from(received_at).to_line_protocol();
+        let time = compiled.timestamp(parsed, received_at);
+        let line = point.timestamp_from(time).to_line_protocol();
         debug!("Queued for InfluxDB: {line}");
         let bucket = compiled
             .config()
@@ -305,69 +344,11 @@ impl Pipeline {
             .unwrap_or(&self.default_bucket);
         self.buffer.push(bucket, line);
 
-        if let Some(http) = &self.http
-            && let Some(content) = compiled.build_http_content(parsed)
-        {
-            http.push(content);
-        }
-    }
-}
-
-/// Sends values to the HTTP forwarder's task without waiting for it.
-struct ForwardQueue {
-    sender: mpsc::Sender<Value>,
-    /// Values dropped since the queue became full.
-    dropped: Cell<u64>,
-}
-
-impl ForwardQueue {
-    fn new(sender: mpsc::Sender<Value>) -> Self {
-        Self {
-            sender,
-            dropped: Cell::new(0),
-        }
-    }
-
-    /// Queue `content`, or drop it if the queue is full.
-    fn push(&self, content: Value) {
-        let dropped = self.dropped.get();
-        if self.sender.try_send(content).is_ok() {
-            if dropped > 0 {
-                warn!("HTTP forwarding continues; {dropped} forwards were dropped");
-                self.dropped.set(0);
+        if let Some(http) = &self.http {
+            let content = compiled.build_http_content(parsed);
+            if !content.is_empty() {
+                http.push(&content);
             }
-        } else {
-            // Logged once, not for every message while the destination is slow.
-            if dropped == 0 {
-                warn!(
-                    "HTTP destination is too slow, {} forwards are waiting: dropping new ones",
-                    self.sender.max_capacity()
-                );
-            }
-            self.dropped.set(dropped + 1);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_forward_queue_drops_new_values_when_full() {
-        let (sender, mut receiver) = mpsc::channel(2);
-        let queue = ForwardQueue::new(sender);
-        for i in 1..=4 {
-            queue.push(Value::from(i));
-        }
-        assert_eq!(queue.dropped.get(), 2);
-        assert_eq!(receiver.try_recv().ok(), Some(Value::from(1)));
-
-        // Once there is room, forwarding continues.
-        queue.push(Value::from(5));
-        assert_eq!(queue.dropped.get(), 0);
-        assert_eq!(receiver.try_recv().ok(), Some(Value::from(2)));
-        assert_eq!(receiver.try_recv().ok(), Some(Value::from(5)));
-        assert!(receiver.try_recv().is_err());
     }
 }
