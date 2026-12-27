@@ -123,7 +123,7 @@ docker run -d --name sinqtt --restart unless-stopped \
   ghcr.io/hardwario/sinqtt:1
 ```
 
-The tags follow the releases: `1.4.0`, `1.4`, `1` and `latest`. The image of the newest release is built again each month to include fixes of its base image. The image runs `sinqtt --config /etc/sinqtt/config.yml --daemon` as a non-root user. In a container, `localhost` is the container itself: give the broker and InfluxDB by their host names or addresses (in Docker Compose, their service names).
+The tags follow the releases: `1.5.0`, `1.5`, `1` and `latest`. The image of the newest release is built again each month to include fixes of its base image. The image runs `sinqtt --config /etc/sinqtt/config.yml --daemon` as a non-root user. In a container, `localhost` is the container itself: give the broker and InfluxDB by their host names or addresses (in Docker Compose, their service names).
 
 ### Release binaries
 

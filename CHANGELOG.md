@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-27
+
 ### Upgrading
 
 - A tag called `time`, or a point whose only field is `time`, is now an error. InfluxDB has
@@ -254,6 +256,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Initial release: an MQTT to InfluxDB v3 bridge, compatible with the configuration of the
 Python `mqtt2influxdb`.
 
+[1.5.0]: https://github.com/hardwario/sinqtt/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/hardwario/sinqtt/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/hardwario/sinqtt/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/hardwario/sinqtt/compare/v1.1.0...v1.2.0
