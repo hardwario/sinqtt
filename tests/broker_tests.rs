@@ -35,27 +35,20 @@ async fn free_port() -> u16 {
 struct Broker {
     process: Child,
     port: u16,
-    dir: TempDir,
 }
 
 impl Broker {
     async fn start() -> Self {
         let port = free_port().await;
-        let dir = TempDir::new().expect("directory");
-        let process = Self::spawn(&dir, port).await;
-        Self { process, port, dir }
+        let process = Self::spawn(port).await;
+        Self { process, port }
     }
 
-    async fn spawn(dir: &TempDir, port: u16) -> Child {
-        let config = dir.path().join("mosquitto.conf");
-        std::fs::write(
-            &config,
-            format!("listener {port} 127.0.0.1\nallow_anonymous true\n"),
-        )
-        .expect("configuration");
+    async fn spawn(port: u16) -> Child {
+        // Without a configuration file, it accepts any client from this computer. On Ubuntu,
+        // AppArmor lets it read files only from /etc/mosquitto.
         let process = Command::new("mosquitto")
-            .arg("-c")
-            .arg(config)
+            .args(["-p", &port.to_string()])
             .stderr(Stdio::null())
             .spawn()
             .expect("mosquitto is installed");
@@ -69,7 +62,7 @@ impl Broker {
     /// Stop the broker and start it again. It forgets all sessions.
     async fn restart(&mut self) {
         self.stop();
-        self.process = Self::spawn(&self.dir, self.port).await;
+        self.process = Self::spawn(self.port).await;
     }
 
     fn stop(&mut self) {
