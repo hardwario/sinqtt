@@ -189,7 +189,9 @@ points:
   - measurement: temperature
     topic: sensors/+/temperature
     fields:
-      value: $.payload
+      value:
+        value: $.payload
+        type: float
     tags:
       sensor_id: $.topic[1]
 ```
@@ -228,7 +230,7 @@ Options:
 
 - `--test` checks the whole configuration: required values, TLS certificates and keys, the InfluxDB address and token, topic filters, JSONPaths, expressions, field types, schedules and the HTTP destination. It does not connect to anything. It prints `Configuration file is valid.` or the first error and exits with status 1.
 - Without `--daemon`, sinqtt exits with status 1 if it cannot connect to the MQTT broker. Once connected, it reconnects by itself (with a back-off of up to 30 seconds). With `--daemon`, it also retries the initial connection, every 30 seconds.
-- On `SIGTERM` or Ctrl+C, sinqtt disconnects from the broker, writes the points and sends the HTTP forwards it holds (for up to 10 seconds) and exits with status 0.
+- On `SIGTERM` or Ctrl+C, sinqtt disconnects from the broker, writes the points and sends the HTTP forwards it holds (for up to 10 seconds) and exits with status 0. If InfluxDB is not available at that moment, sinqtt tries again for several seconds.
 
 ### Logging
 
@@ -257,13 +259,14 @@ mqtt:
 
 - Setting `cafile` or `certfile` enables TLS. With `cafile`, the server certificate is checked against the CA certificates in that PEM file only. For a broker with a publicly trusted certificate, use the system bundle, for example `/etc/ssl/certs/ca-certificates.crt`. With only `certfile`, the operating system's trust store is used.
 - `certfile` and `keyfile` (PEM; PKCS#8, PKCS#1 or SEC1 keys) must be given together.
-- Payloads up to 1 MiB are processed. Larger messages are skipped, with a warning that names the topic.
+- Payloads up to 1 MiB are processed. Larger messages are skipped, with a warning that names the topic. They still have to be received, and one that takes more than about two minutes ends the connection. If your connection is slow, limit the size of messages in the broker (in Mosquitto, `max_packet_size`).
 
-**Restarts.** Without `client_id`, sinqtt uses a random client ID, and messages sent while it is not connected are lost. With `client_id`, the broker keeps the session and delivers the messages with QoS 1 and 2 later. Three things to know:
+**Restarts.** Without `client_id`, sinqtt uses a random client ID, and messages sent while it is not connected are lost. With `client_id`, the broker keeps the session and delivers the messages with QoS 1 and 2 later. Four things to know:
 
 - Each instance needs its own `client_id`. A broker disconnects a client when another one connects with the same ID.
 - The broker decides how many messages it keeps and for how long. In Mosquitto, see `max_queued_messages` (default 1000), `persistence` and `persistent_client_expiration`.
-- The broker also keeps the subscriptions. After you remove or change topics in the configuration, use a new `client_id`, or remove the old session in the broker. Otherwise, it keeps sending the old topics, which sinqtt ignores.
+- The broker also keeps the subscriptions. You can add topics at any time. After you remove or change topics, use a new `client_id`, or remove the old session in the broker. Otherwise, it keeps sending the old topics. sinqtt ignores them, with a warning, but messages that match both an old and a new topic can be stored twice.
+- After a broken connection, the broker sends messages again if it did not get their acknowledgement. sinqtt recognizes them, unless it was started again in the meantime, for example after a crash. Such messages can be stored twice, unless their time comes from the [payload](#time-of-the-points).
 
 **Retained messages.** The broker sends the retained message of each topic whenever sinqtt subscribes, which is after every start and, without `client_id`, after every reconnection. sinqtt writes it as a new point with the current time. If your devices publish retained values, set `skip_retained: true` to store only new messages, or write `$.retain` into a field or tag to tell them apart.
 
@@ -281,6 +284,7 @@ influxdb:
   org: my-org               # Organization (used by the InfluxDB 2.x API)
   bucket: sensors           # Default bucket (database in InfluxDB 3)
   enable_gzip: false        # Optional gzip compression of writes
+  numbers: auto             # Optional: auto (default) or float, see "Field types"
 ```
 
 - `host` can include a port, which takes precedence over `port`, and a path, for a server behind a reverse proxy: `https://example.com:443/influxdb`.
@@ -318,6 +322,7 @@ points:
 - A message can match several points; each of them is written.
 - If points with the same topic filter have a different `qos`, the highest one is used.
 - A measurement must not start with `#`, because InfluxDB takes such a line for a comment.
+- InfluxDB reserves the name `time`, so do not use it for a field or a tag. InfluxDB 3 also rejects points with a tag and a field of the same name.
 
 #### Time of the points
 
@@ -337,7 +342,12 @@ Without a `type`, JSON numbers become integer or float fields, strings become st
 | `bool` | Boolean field | `1`, `"on"`, `"yes"` → `true` |
 | `booltoint` | Integer 0 or 1 | `"ON"` → `1`, `false` → `0` |
 
-InfluxDB fixes a field's type when the field is first written and rejects values of another type. A sensor that sends `21` one time and `21.5` the next produces an integer and then a float, so the second value is rejected. Use `type: float` for such fields. Expressions always give floats.
+InfluxDB fixes a field's type when the field is first written and rejects values of another type. A sensor that sends `21` one time and `21.5` the next produces an integer and then a float, so the second value is rejected, together with the other fields of its point. There are two ways to avoid this:
+
+- Set `type: float` for each field that can have decimals.
+- Set `numbers: float` in the `influxdb` section. All JSON numbers in fields without a `type` are then stored as floats. Use it from the start: InfluxDB rejects floats in fields that it already has as integers. Fields with `type: int` or `booltoint` are still integers.
+
+Expressions always give floats.
 
 #### Payload formats
 
@@ -443,6 +453,8 @@ For each written point with `httpcontent`, sinqtt sends the values as a JSON obj
 
 Requests are sent one at a time, in order. Forwarding does not depend on the InfluxDB write, and a slow destination does not hold up messages or InfluxDB writes: up to 10 000 requests or 10 MB wait in a queue, and beyond that new ones are dropped, with a warning. Failed requests are logged and not retried. The log shows only the host of the destination, because the address of a webhook is often a secret.
 
+`destination` must be the final address. If a `post` is answered with HTTP 301, or with HTTP 302 or 303 to the same path elsewhere, such as from HTTP to HTTPS, the destination has moved. The redirected request would not contain the values, so this is an error. Other redirects are followed: HTTP 307 and 308 repeat the request, and with HTTP 302 or 303 to another path, services such as Google Apps Script refer to their answer. The log mentions the first of these.
+
 ### Base64 decoding (optional)
 
 ```yaml
@@ -470,7 +482,7 @@ decodes the Base64 value at `source`, which can then be used as `$.base64decoded
 | InfluxDB rejects points because of their data, for example a field type conflict | Only these points are dropped, with a warning. |
 | A request is too large for InfluxDB or a proxy (HTTP 413) | Smaller requests are sent. A single point that is too large is dropped. |
 | More than 100 000 points or 50 MB are waiting | The oldest are dropped, with a warning. |
-| sinqtt stops | It has up to 10 seconds to write what it holds. The rest is lost, with a warning. |
+| sinqtt stops | It has up to 10 seconds to write what it holds, and tries again if InfluxDB is not available. The rest is lost, with a warning. Points that InfluxDB refuses, for example because of an expired token, are given up at once. |
 | sinqtt crashes, or the computer loses power | Points that were not written yet are lost. They are kept in memory only, and the broker already has the acknowledgement. |
 | sinqtt is not connected to the broker | Messages are lost, unless [`client_id`](#mqtt) is set. |
 
@@ -512,8 +524,12 @@ points:
   - measurement: environment
     topic: devices/+/telemetry
     fields:
-      temperature: $.payload.temperature
-      humidity: $.payload.humidity
+      temperature:
+        value: $.payload.temperature
+        type: float
+      humidity:
+        value: $.payload.humidity
+        type: float
       pressure:
         value: $.payload.pressure
         type: float
@@ -547,7 +563,9 @@ points:
     topic: meters/+/energy
     schedule: '*/5 * * * *'
     fields:
-      value: $.payload
+      value:
+        value: $.payload
+        type: float
 ```
 
 ---
@@ -593,7 +611,9 @@ Create the user with `sudo useradd --system --no-create-home sinqtt`, make the c
 
 ## Troubleshooting
 
-- **Values are rejected with "invalid column type"**: the field was first written with another type. Set `type: float` (or another type) for the field, or write to a new measurement.
+- **Values are rejected with "invalid column type" or "field type conflict"**: the field was first written with another type. See [field types](#field-types). If the field is an integer in InfluxDB and your values have decimals, write to a new measurement or field with `type: float`.
+- **Messages are stored twice after a change of topics**: the broker still has the old subscriptions. Use a new `client_id`. See [restarts](#mqtt).
+- **"The destination has moved"**: set `http.destination` to the address it redirects to, usually with `https://`.
 - **`version 'GLIBC_2.38' not found`**: the Linux binaries of versions 1.1.0 to 1.3.0 start only on recent distributions. Use 1.4.0 or newer, which needs glibc 2.28.
 - **The same value is stored again after each restart**: it is a retained message. See [retained messages](#mqtt).
 - **"The broker refused ... subscriptions"**: the user has no access to these topics. Check the access rules of the broker.
