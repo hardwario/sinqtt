@@ -100,7 +100,8 @@ Each of these is covered by tests and fixed a real bug:
   web interface. After the first success the API does not change any more.
 - Points are dropped only if InfluxDB says that their data is wrong (400 and 422) or a single one
   is too large (413). With any other failure they go back to the buffer: a wrong token, a missing
-  bucket or an unknown answer says nothing about the data.
+  bucket or an unknown answer says nothing about the data. Nor does a 400 or 422 of the v3 API
+  that does not mention the line protocol: it is about the database, such as their number.
 - InfluxDB 2 answers 422 with "partial write" after storing the valid points, and 400 with the
   lines it cannot parse. Otherwise a rejected v2 batch is split, at most `MAX_SPLITS` times.
 - A batch that times out or gives a server error is sent again in smaller parts, and a single

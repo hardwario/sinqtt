@@ -466,7 +466,7 @@ decodes the Base64 value at `source`, which can then be used as `$.base64decoded
 | Situation | What happens |
 |---|---|
 | InfluxDB cannot be reached, is overloaded (HTTP 429 or 5xx) or too slow | Points are kept and written later. After a timeout or a server error, sinqtt tries smaller batches. |
-| InfluxDB refuses the write: expired token (401, 403), missing bucket (404), or any other answer that does not confirm it | Points are kept and tried again, at least every 30 seconds, so you can correct the problem while sinqtt runs. |
+| InfluxDB refuses the write: expired token (401, 403), missing bucket (404), limit on the number of databases, or any other answer that does not confirm it | Points are kept and tried again, at least every 30 seconds, so you can correct the problem while sinqtt runs. |
 | InfluxDB rejects points because of their data, for example a field type conflict | Only these points are dropped, with a warning. |
 | A request is too large for InfluxDB or a proxy (HTTP 413) | Smaller requests are sent. A single point that is too large is dropped. |
 | More than 100 000 points or 50 MB are waiting | The oldest are dropped, with a warning. |
