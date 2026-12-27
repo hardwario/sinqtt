@@ -37,8 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Points are dropped only if their data is wrong.** Before, an expired token (HTTP 401), a
-  missing bucket (404), a slow request (408) and other unexpected answers dropped the batch. The
-  points are now kept and tried again, so the problem can be corrected while sinqtt runs.
+  missing bucket (404), the limit of InfluxDB 3 Core on the number of databases, a slow request
+  (408) and other unexpected answers dropped the batch. The points are now kept and tried again,
+  so the problem can be corrected while sinqtt runs.
 - Only HTTP 204 counts as a successful write, which is what InfluxDB answers. A web page with
   HTTP 200, such as the login page of a proxy, is now an error.
 - Each bucket is written on its own, so a problem with one no longer holds up the others.

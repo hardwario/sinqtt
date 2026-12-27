@@ -126,8 +126,22 @@ async fn test_error_classification() {
         (500, "", "unavailable"),
         (429, "", "unavailable"),
         (408, "", "unavailable"),
-        (400, r#"{"error":"bad line"}"#, "rejected"),
-        (422, "", "rejected"),
+        (
+            400,
+            r#"{"error":"parsing for line protocol failed"}"#,
+            "rejected",
+        ),
+        // Answers of InfluxDB 3 that say nothing about the data.
+        (
+            422,
+            r#"{"error":"Adding a new database would exceed limit of 5 databases"}"#,
+            "other",
+        ),
+        (
+            400,
+            r#"{"error":"invalid character in database or rp name"}"#,
+            "other",
+        ),
         (413, "", "too large"),
         (401, "", "other"),
         (403, "", "other"),
@@ -307,7 +321,8 @@ async fn test_batch_writer_v2_isolates_rejected_lines() {
 
 #[tokio::test]
 async fn test_batch_writer_v3_rejected_batch_not_split() {
-    let server = MockServer::start(|_| (400, r#"{"error":"bad request"}"#.to_string())).await;
+    const REJECTED: &str = r#"{"error":"parsing for line protocol failed"}"#;
+    let server = MockServer::start(|_| (400, REJECTED.to_string())).await;
     let buffer = write_buffer();
     for i in 1..=4 {
         buffer.push("a", format!("m v={i}"));

@@ -304,6 +304,12 @@ impl InfluxDBWriter {
                     partial.log(bucket, lines.len());
                     return Ok(());
                 }
+                // InfluxDB 3 describes wrong lines as errors of the line protocol. Its other
+                // answers with this status are about the database, such as an invalid name
+                // or the limit on the number of databases.
+                if api == WriteApi::V3 && !answer.contains("line protocol") {
+                    return Err(WriteError::Refused(message));
+                }
                 WriteError::Rejected {
                     message,
                     api,
