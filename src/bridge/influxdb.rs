@@ -576,6 +576,16 @@ impl FieldValue {
         }
     }
 
+    /// An integer as a float. Beyond 2^53, it is rounded.
+    #[must_use]
+    pub fn integer_to_float(self) -> Self {
+        match self {
+            Self::Int(i) => Self::Float(i as f64),
+            Self::UInt(u) => Self::Float(u as f64),
+            other => other,
+        }
+    }
+
     /// Create a Float field value.
     #[must_use]
     pub const fn float(value: f64) -> Self {

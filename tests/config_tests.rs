@@ -1,6 +1,8 @@
 //! Comprehensive tests for configuration module.
 
-use sinqtt::config::{Config, FieldSpec, HttpFormat, TimestampSource, parse_config_with_env};
+use sinqtt::config::{
+    Config, FieldSpec, HttpFormat, NumberType, TimestampSource, parse_config_with_env,
+};
 use sinqtt::error::ConfigError;
 use sinqtt::load_config;
 use std::collections::HashMap;
@@ -1315,4 +1317,45 @@ fn test_tls_files_are_loaded() {
     assert!(error.contains("no valid CA certificate"), "{error}");
     let error = error_of(tls(format!("  certfile: '{cert}'\n  keyfile: '{cert}'")));
     assert!(error.contains("private key"), "{error}");
+}
+
+// ============================================================================
+// Numbers and reserved names
+// ============================================================================
+
+#[test]
+fn test_numbers_setting() {
+    let config = |numbers: &str| {
+        let influxdb = format!("host: h, token: t, org: o, bucket: b{numbers}");
+        load_yaml_config(&format!(
+            "mqtt: {{host: h, port: 1883}}\ninfluxdb: {{{influxdb}}}\npoints:\n  - {{measurement: m, topic: t, fields: {{v: $.payload}}}}\n"
+        ))
+        .map(|config| config.influxdb.numbers)
+    };
+    assert_eq!(config("").expect("valid"), NumberType::Auto);
+    assert_eq!(config(", numbers: auto").expect("valid"), NumberType::Auto);
+    assert_eq!(
+        config(", numbers: float").expect("valid"),
+        NumberType::Float
+    );
+    let error = config(", numbers: decimal").expect_err("unknown value");
+    assert!(error.to_string().contains("influxdb.numbers"), "{error}");
+}
+
+#[test]
+fn test_names_that_influxdb_does_not_accept() {
+    let config = |fields: &str, tags: &str| {
+        load_yaml_config(&format!(
+            "mqtt: {{host: h, port: 1883}}\ninfluxdb: {{host: h, token: t, org: o, bucket: b}}\npoints:\n  - {{measurement: m, topic: t, fields: {{{fields}}}, tags: {{{tags}}}}}\n"
+        ))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    };
+    let error = config("v: $.payload", "time: x").expect_err("never stored");
+    assert!(error.contains("points[0] (m): InfluxDB does not accept a tag called 'time'"));
+    let error = config("time: $.payload", "").expect_err("never stored");
+    assert!(error.contains("InfluxDB does not accept a field called 'time'"));
+    // InfluxDB 2 stores something for these, so they are only reported.
+    assert_eq!(config("time: $.payload.t, v: $.payload.v", ""), Ok(()));
+    assert_eq!(config("id: $.payload.id", "id: '$.topic[0]'"), Ok(()));
 }

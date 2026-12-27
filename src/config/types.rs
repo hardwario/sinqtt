@@ -76,6 +76,21 @@ pub struct InfluxDBConfig {
     pub bucket: String,
     #[serde(default, deserialize_with = "deserialize_bool")]
     pub enable_gzip: bool,
+    /// How JSON numbers are stored in fields without a `type`.
+    #[serde(default)]
+    pub numbers: NumberType,
+}
+
+/// How JSON numbers are stored in fields without a `type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumberType {
+    /// `21` as an integer and `21.5` as a float. `InfluxDB` accepts only one of them in the
+    /// same field.
+    #[default]
+    Auto,
+    /// All as floats.
+    Float,
 }
 
 impl InfluxDBConfig {
