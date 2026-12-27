@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+- A tag called `time`, or a point whose only field is `time`, is now an error. InfluxDB has
+  always rejected such points. `--test` and the start warn about other names that only
+  InfluxDB 3 rejects.
+- HTTP forwarding with `action: post` now fails if the destination has moved, for example from
+  HTTP to HTTPS. Before, the values were lost without a warning. Set `http.destination` to the
+  new address.
+
+### Added
+
+- `influxdb.numbers: float` stores all JSON numbers in fields without a `type` as floats. With
+  the default, `auto`, a field that gets `21` first refuses `21.5` later.
+- A warning if the broker sends topics that no point uses, because a session with `client_id`
+  still has subscriptions from an earlier configuration.
+
+### Changed
+
+- The Windows program no longer needs the Visual C++ Redistributable.
+- At shutdown, sinqtt tries again for several seconds if InfluxDB is not available. Before, it
+  gave up its points at the first refused connection.
+- The Docker image is built only from binaries whose attestation shows that the release workflow
+  made them.
+
+### Fixed
+
+- With `client_id` and `qos: 2`, a restart or a broken connection could stop the bridge for good:
+  "Received unsolicited ack" was logged at each connection, and no message arrived.
+- With `client_id`, messages were stored twice after adding a topic that overlaps an earlier one,
+  for example `node/#` to `node/+/temperature`.
+- With `client_id`, messages could be stored twice after a broken connection, and after a restart
+  of sinqtt or the broker under load.
+- With `client_id`, the bridge could stay connected without subscriptions if the broker lost the
+  session and the next connection broke at once.
+- Messages that arrived just before a connection ended were stored with the time of the next
+  connection, or lost if sinqtt was stopped before that.
+- The Docker Compose example and the examples in the README lost values with decimals if the first
+  value was a whole number.
+
 ## [1.4.0] - 2026-12-27
 
 ### Upgrading

@@ -29,8 +29,14 @@ points:
   - measurement: chester
     topic: chester/+/data
     fields:
-      voltage: $.payload.battery.voltage
-      temperature: $.payload.thermometer.temperature
+      # InfluxDB keeps the type of the first value. Without `type: float`, that would be an
+      # integer if the first message has a whole number, and 4.25 would be refused later.
+      voltage:
+        value: $.payload.battery.voltage
+        type: float
+      temperature:
+        value: $.payload.thermometer.temperature
+        type: float
       fahrenheit: = 32 + $.payload.thermometer.temperature * 9 / 5
     tags:
       id: $.topic[1]

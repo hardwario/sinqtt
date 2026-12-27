@@ -91,7 +91,20 @@ Each of these is covered by tests and fixed a real bug:
 - A message over `MAX_PAYLOAD_SIZE` is skipped, but the connection must survive it: rumqttc ends
   the connection at a packet over its limit, and a retained one would end it again each time.
 - Subscribe again after a reconnection only if the broker did not resume the session, because it
-  sends all retained messages for each new subscription.
+  sends all retained messages for each new subscription. A session the broker lost once has no
+  subscriptions, even if the next connection resumes it.
+- The first subscription in a resumed session also unsubscribes from the other filters of the
+  configuration. A subscription from an earlier configuration that overlaps a new one would
+  deliver each message twice.
+- rumqttc forgets the packet ids of QoS 2 messages with each connection and takes a repeated PUBREL
+  for an error. Without `accept_releases`, a resumed session fails again at each connection.
+- A message that the broker repeats is skipped only if it has DUP set and the same packet id and
+  content as an earlier one whose acknowledgement may be lost (`Unconfirmed`). DUP alone also
+  marks messages that never arrived.
+- After an error, rumqttc still holds events that it has read. They are handled at once
+  (`handle_remaining`), not after the next connection.
+- After DISCONNECT, wait until the broker closes the connection. Closing it with unread data resets
+  it, and the broker loses the last acknowledgements.
 - Line protocol escaping includes `\n`, `\r` and `\t`, which prevents injecting points
   through tag values. Trailing backslashes are removed and backslashes before an escaped
   character are doubled; otherwise a value such as `x\` swallows the next tag.
@@ -108,6 +121,9 @@ Each of these is covered by tests and fixed a real bug:
   line that keeps failing goes to the end of the queue. Buckets do not wait for each other.
 - The buffer holds at most `MAX_BUFFERED_LINES` and `MAX_BUFFERED_BYTES`, and drops the oldest
   lines beyond that.
+- HTTP forwarding does not follow a redirect that shows that the destination has moved, if the
+  next request would have no body. The values would be lost, and the page that answers would pass
+  for a success.
 - The InfluxDB client follows only redirects 307 and 308. The others turn the write into a
   GET, and the page that answers it would pass for a stored write.
 - A token that cannot be sent in an HTTP header is a configuration error, not an outage to
@@ -141,6 +157,8 @@ Each of these is covered by tests and fixed a real bug:
 
 - Unit tests live next to the code in `#[cfg(test)]` modules; integration tests are in
   `tests/`. Add tests for new behaviour, and a regression test for every bug fix.
+- `tests/mqtt_tests.rs` has a scripted MQTT broker, which can end the connection at a given packet.
+  Use it for everything about sessions and reconnections.
 - `tests/common/mod.rs` is a small mock HTTP server. `tests/influxdb_writer_tests.rs` uses it to
   test the InfluxDB writer (API selection, partial writes, retries, batching) without a real
   InfluxDB, and `tests/broker_tests.rs` to test the whole binary with a real Mosquitto.
@@ -167,8 +185,12 @@ Each of these is covered by tests and fixed a real bug:
   crates.io (trusted publishing, no token).
 - Jobs with a token for publishing must not compile anything: build scripts of dependencies
   could read or request it.
-- Run `docker.yml` by hand to publish the image of an earlier tag. `latest`, the major and the
-  minor tag move only to newer releases.
+- Run `docker.yml` by hand to publish the image of an earlier tag, from 1.4.0. It verifies the
+  attestation of the binaries, which older releases do not have. `latest`, the major and the minor
+  tag move only to newer releases.
+- Releases are immutable: their files and tag cannot be changed any more. `gh release create`
+  uploads all files to a draft before it publishes the release. To correct a release, make a new
+  version.
 - Never commit secrets. Configuration files and fixtures take tokens and passwords from
   environment variables (`${INFLUXDB_TOKEN}`).
 - Do not commit tool-specific agent files (for example `CLAUDE.md`, `.claude/`, `.cursor/`).
