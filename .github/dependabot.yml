@@ -15,3 +15,17 @@ updates:
     groups:
       github-actions:
         patterns: ['*']
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+
+  # The tools that build the Linux binaries (build-requirements.txt).
+  - package-ecosystem: pip
+    directory: /.github
+    schedule:
+      interval: weekly
+    groups:
+      build-tools:
+        patterns: ['*']

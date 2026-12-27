@@ -1,0 +1,44 @@
+name: Build a Linux binary
+description: >-
+  Builds target/<target>/release/sinqtt for an old glibc, and checks that it starts there.
+  Used by CI and by the release, so that a release is built in a way that CI has tested.
+
+inputs:
+  target:
+    description: Rust target, such as aarch64-unknown-linux-gnu
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install the build tools
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        rustup toolchain install stable --profile minimal --no-self-update
+        rustup default stable
+        rustup target add "$TARGET"
+        python3 -m venv "$RUNNER_TEMP/build-tools"
+        "$RUNNER_TEMP/build-tools/bin/pip" install --require-hashes --only-binary :all: \
+          -r .github/build-requirements.txt
+        echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
+
+    - name: Build
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        source .github/scripts/glibc.sh
+        cargo zigbuild --locked --release --target "$TARGET.$MIN_GLIBC"
+
+    - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      if: ${{ !startsWith(inputs.target, 'x86_64') }}
+      with:
+        platforms: arm64,arm
+
+    - name: Check that it starts with the old glibc
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: .github/scripts/check-linux-binary.sh "target/$TARGET/release/sinqtt" "$TARGET"
