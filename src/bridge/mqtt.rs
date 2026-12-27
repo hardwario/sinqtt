@@ -1,21 +1,30 @@
 //! MQTT client handler.
 
+use super::topics::Subscription;
 use crate::config::MqttConfig;
 use crate::error::SinqttError;
 use rumqttc::{
-    AsyncClient, Event, EventLoop, MqttOptions, Outgoing, Packet, QoS, SubscribeFilter,
-    SubscribeReasonCode, Transport,
+    AsyncClient, Event, EventLoop, MqttOptions, Outgoing, Packet, Publish, QoS, SubAck,
+    SubscribeFilter, SubscribeReasonCode, Transport,
 };
 use std::hash::{BuildHasher, Hasher};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-/// Largest incoming MQTT packet accepted (payload plus headers).
+/// Largest payload processed. Messages with a larger one are skipped.
+pub const MAX_PAYLOAD_SIZE: usize = 1024 * 1024;
+
+/// Largest packet accepted from the broker: the most that MQTT allows (256 MB).
 ///
-/// rumqttc's default is 10 KiB, which is too small for many JSON payloads.
-pub const MAX_PACKET_SIZE: usize = 1024 * 1024;
+/// rumqttc ends the connection at a larger packet. With a lower limit, one large retained
+/// message would end it again after every reconnection. Payloads over
+/// [`MAX_PAYLOAD_SIZE`] are therefore received and then skipped.
+const MAX_INCOMING_PACKET_SIZE: usize = 256 * 1024 * 1024;
+/// Largest packet sent to the broker, in practice the list of topic filters.
+const MAX_OUTGOING_PACKET_SIZE: usize = 1024 * 1024;
 
 /// Keep-alive interval sent to the broker.
 const KEEP_ALIVE: Duration = Duration::from_secs(60);
@@ -23,6 +32,9 @@ const KEEP_ALIVE: Duration = Duration::from_secs(60);
 const RECONNECT_DELAY_MIN: Duration = Duration::from_secs(1);
 /// Longest delay between reconnection attempts.
 const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(30);
+/// A connection that lasted this long was a working one, so the delay starts again from
+/// the minimum. After a shorter one it keeps growing.
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 /// How long to wait for the DISCONNECT packet to be sent on shutdown.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -57,48 +69,89 @@ impl UniqueClock {
     }
 }
 
+/// A [`UniqueClock`] for all connections to the broker, so that messages received on
+/// different ones get distinct timestamps too.
+#[derive(Debug, Clone, Default)]
+pub struct ReceiveClock(Arc<Mutex<UniqueClock>>);
+
+impl ReceiveClock {
+    fn now(&self) -> jiff::Timestamp {
+        self.0
+            .lock()
+            // The clock stays consistent even if a holder panicked.
+            .unwrap_or_else(PoisonError::into_inner)
+            .next(jiff::Timestamp::now())
+    }
+}
+
 /// Message received from MQTT broker.
 #[derive(Debug, Clone)]
 pub struct MqttMessage {
     pub topic: String,
     pub payload: Vec<u8>,
     pub qos: u8,
+    /// The broker had stored the message and sent it because of a new subscription.
+    pub retain: bool,
     /// When the message was received from the broker.
     pub received_at: jiff::Timestamp,
+    /// Index of the connection it was received on (see
+    /// [`SubscriptionPlan`](super::SubscriptionPlan)).
+    pub connection: usize,
 }
 
 /// MQTT handler for connecting to broker and receiving messages.
 pub struct MqttHandler {
     client: AsyncClient,
     eventloop: EventLoop,
-    topics: Vec<String>,
+    connection: usize,
+    subscriptions: Vec<Subscription>,
+    /// The broker accepted all subscriptions, so it knows them if it resumes the session.
+    subscribed: bool,
+    skip_retained: bool,
+    clock: ReceiveClock,
     tls: bool,
 }
 
 impl MqttHandler {
-    /// Create a new MQTT handler from configuration.
+    /// Create the handler of one connection to the broker.
     ///
-    /// TLS is enabled when `cafile` is set.
+    /// `connection` is its index in the [`SubscriptionPlan`](super::SubscriptionPlan). TLS
+    /// is enabled when `cafile` or a client certificate is set.
     ///
     /// # Errors
     ///
     /// Returns an error if the TLS certificates or key cannot be loaded.
-    pub fn new(config: &MqttConfig, topics: Vec<String>) -> Result<Self, SinqttError> {
-        let client_id = generate_client_id();
+    pub fn new(
+        config: &MqttConfig,
+        connection: usize,
+        subscriptions: Vec<Subscription>,
+        clock: ReceiveClock,
+    ) -> Result<Self, SinqttError> {
+        let client_id = match &config.client_id {
+            // Each connection needs its own id. The first one uses it as configured.
+            Some(id) if connection > 0 => format!("{id}-{}", connection + 1),
+            Some(id) => id.clone(),
+            None => generate_client_id(),
+        };
         debug!("MQTT client id: {client_id}");
 
         let mut options = MqttOptions::new(client_id, &config.host, config.port);
         options.set_keep_alive(KEEP_ALIVE);
-        options.set_clean_session(true);
-        options.set_max_packet_size(MAX_PACKET_SIZE, MAX_PACKET_SIZE);
+        // With a fixed client id, the broker keeps the subscriptions and queues messages
+        // while sinqtt is away. With a random one, nobody would come back for them.
+        options.set_clean_session(config.client_id.is_none());
+        options.set_max_packet_size(MAX_INCOMING_PACKET_SIZE, MAX_OUTGOING_PACKET_SIZE);
 
         if let Some(username) = &config.username {
             options.set_credentials(username, config.password.as_deref().unwrap_or_default());
         }
 
-        let tls = config.cafile.is_some();
-        if tls {
-            options.set_transport(create_tls_transport(config)?);
+        let tls = crate::tls::client_config(config)?;
+        let uses_tls = tls.is_some();
+        if let Some(tls) = tls {
+            options.set_transport(Transport::tls_with_config(
+                rumqttc::TlsConfiguration::Rustls(Arc::new(tls)),
+            ));
         }
 
         let (client, eventloop) = AsyncClient::new(options, 100);
@@ -106,8 +159,12 @@ impl MqttHandler {
         Ok(Self {
             client,
             eventloop,
-            topics,
-            tls,
+            connection,
+            subscriptions,
+            subscribed: false,
+            skip_retained: config.skip_retained,
+            clock,
+            tls: uses_tls,
         })
     }
 
@@ -116,10 +173,10 @@ impl MqttHandler {
         &self.client
     }
 
-    /// Topic filters this handler subscribes to.
+    /// The subscriptions of this connection.
     #[must_use]
-    pub fn topics(&self) -> &[String] {
-        &self.topics
+    pub fn subscriptions(&self) -> &[Subscription] {
+        &self.subscriptions
     }
 
     /// Whether the connection uses TLS.
@@ -133,16 +190,20 @@ impl MqttHandler {
     /// A single request keeps this from blocking on the client's request
     /// channel, which is only drained while the event loop is polled.
     fn subscribe_topics(&self) -> Result<(), SinqttError> {
-        if self.topics.is_empty() {
+        if self.subscriptions.is_empty() {
             return Ok(());
         }
-        for topic in &self.topics {
-            info!("Subscribing to topic: {}", topic);
+        for Subscription { filter, qos } in &self.subscriptions {
+            info!("Subscribing to topic: {filter} (QoS {qos})");
         }
-        let filters = self
-            .topics
-            .iter()
-            .map(|topic| SubscribeFilter::new(topic.clone(), QoS::AtLeastOnce));
+        let filters = self.subscriptions.iter().map(|subscription| {
+            let qos = match subscription.qos {
+                0 => QoS::AtMostOnce,
+                1 => QoS::AtLeastOnce,
+                _ => QoS::ExactlyOnce,
+            };
+            SubscribeFilter::new(subscription.filter.clone(), qos)
+        });
         self.client.try_subscribe_many(filters)?;
         Ok(())
     }
@@ -166,14 +227,14 @@ impl MqttHandler {
         tx: mpsc::Sender<MqttMessage>,
         cancel: CancellationToken,
     ) -> Result<(), SinqttError> {
-        info!(
-            "Starting MQTT event loop, {} topics configured",
-            self.topics.len()
+        debug!(
+            "Starting MQTT event loop, {} subscriptions",
+            self.subscriptions.len()
         );
 
         let mut connected_once = false;
+        let mut connected_at: Option<Instant> = None;
         let mut reconnect_delay = RECONNECT_DELAY_MIN;
-        let mut clock = UniqueClock::default();
 
         loop {
             let event = tokio::select! {
@@ -183,51 +244,28 @@ impl MqttHandler {
 
             match event {
                 Ok(Event::Incoming(Packet::ConnAck(connack))) => {
-                    if connack.code == rumqttc::ConnectReturnCode::Success {
-                        info!("Connected to MQTT broker");
-                        connected_once = true;
-                        reconnect_delay = RECONNECT_DELAY_MIN;
-                        if let Err(e) = self.subscribe_topics() {
-                            error!("Failed to subscribe to topics: {}", e);
-                        }
-                    } else {
-                        error!("MQTT connection refused: {:?}", connack.code);
+                    // rumqttc returns an error if the broker refuses the connection.
+                    info!("Connected to MQTT broker");
+                    connected_once = true;
+                    connected_at = Some(Instant::now());
+                    if connack.session_present && self.subscribed {
+                        // Subscribing again would only make the broker send all retained
+                        // messages again.
+                        debug!("The broker resumed the session with its subscriptions");
+                    } else if let Err(e) = self.subscribe_topics() {
+                        error!("Failed to subscribe to topics: {}", e);
                     }
                 }
-                Ok(Event::Incoming(Packet::SubAck(suback))) => {
-                    let failed = suback
-                        .return_codes
-                        .iter()
-                        .filter(|code| matches!(code, SubscribeReasonCode::Failure))
-                        .count();
-                    if failed > 0 {
-                        warn!("Broker rejected {failed} topic subscription(s)");
-                    } else {
-                        debug!("Subscription acknowledged: {:?}", suback);
-                    }
-                }
+                Ok(Event::Incoming(Packet::SubAck(suback))) => self.check_suback(&suback),
                 Ok(Event::Incoming(Packet::Publish(publish))) => {
-                    debug!(
-                        "Received message on topic: {} ({} bytes)",
-                        publish.topic,
-                        publish.payload.len()
-                    );
-
-                    let msg = MqttMessage {
-                        topic: publish.topic,
-                        payload: publish.payload.to_vec(),
-                        qos: publish.qos as u8,
-                        received_at: clock.next(jiff::Timestamp::now()),
+                    let Some(msg) = self.receive(publish) else {
+                        continue;
                     };
-
-                    tokio::select! {
-                        result = tx.send(msg) => {
-                            if result.is_err() {
-                                warn!("Message receiver dropped, stopping MQTT handler");
-                                return Ok(());
-                            }
-                        }
-                        () = cancel.cancelled() => break,
+                    // The broker already has the acknowledgement, so the message must not
+                    // be dropped here. Processing never waits, so there is room soon.
+                    if tx.send(msg).await.is_err() {
+                        warn!("Message receiver dropped, stopping MQTT handler");
+                        return Ok(());
                     }
                 }
                 Ok(Event::Incoming(Packet::PingResp)) => {
@@ -246,6 +284,12 @@ impl MqttHandler {
                     if !connected_once {
                         return Err(e.into());
                     }
+                    if connected_at
+                        .take()
+                        .is_some_and(|since| since.elapsed() >= STABLE_CONNECTION)
+                    {
+                        reconnect_delay = RECONNECT_DELAY_MIN;
+                    }
                     error!(
                         "MQTT connection error: {}; reconnecting in {}s",
                         e,
@@ -260,12 +304,67 @@ impl MqttHandler {
             }
         }
 
-        self.shutdown().await;
+        self.shutdown(&tx).await;
         Ok(())
     }
 
+    /// Log which subscriptions the broker refused. Its answers have the order of the filters.
+    fn check_suback(&mut self, suback: &SubAck) {
+        let refused: Vec<&str> = self
+            .subscriptions
+            .iter()
+            .zip(&suback.return_codes)
+            .filter(|(_, code)| matches!(code, SubscribeReasonCode::Failure))
+            .map(|(subscription, _)| subscription.filter.as_str())
+            .collect();
+        self.subscribed = refused.is_empty();
+        if refused.is_empty() {
+            debug!("Subscription acknowledged: {:?}", suback);
+        } else if refused.len() == self.subscriptions.len() {
+            error!(
+                "The broker refused all subscriptions, so no messages will arrive: {}",
+                refused.join(", ")
+            );
+        } else {
+            warn!(
+                "The broker refused {} of {} subscriptions: {}",
+                refused.len(),
+                self.subscriptions.len(),
+                refused.join(", ")
+            );
+        }
+    }
+
+    /// Turn a received packet into a message, or `None` if it is to be skipped.
+    fn receive(&self, publish: Publish) -> Option<MqttMessage> {
+        let size = publish.payload.len();
+        debug!(
+            "Received message on topic: {} ({size} bytes)",
+            publish.topic
+        );
+        if size > MAX_PAYLOAD_SIZE {
+            warn!(
+                "Skipped a message of {size} bytes on topic {}: the limit is {MAX_PAYLOAD_SIZE} bytes",
+                publish.topic
+            );
+            return None;
+        }
+        if publish.retain && self.skip_retained {
+            debug!("Skipped a retained message on topic: {}", publish.topic);
+            return None;
+        }
+        Some(MqttMessage {
+            topic: publish.topic,
+            payload: publish.payload.to_vec(),
+            qos: publish.qos as u8,
+            retain: publish.retain,
+            received_at: self.clock.now(),
+            connection: self.connection,
+        })
+    }
+
     /// Send DISCONNECT to the broker and give the event loop a moment to flush it.
-    async fn shutdown(&mut self) {
+    async fn shutdown(&mut self, tx: &mpsc::Sender<MqttMessage>) {
         info!("Disconnecting from MQTT broker");
         if self.client.try_disconnect().is_err() {
             return;
@@ -274,6 +373,14 @@ impl MqttHandler {
             loop {
                 match self.eventloop.poll().await {
                     Ok(Event::Outgoing(Outgoing::Disconnect)) | Err(_) => break,
+                    // Messages read before the DISCONNECT are already acknowledged.
+                    Ok(Event::Incoming(Packet::Publish(publish))) => {
+                        if let Some(msg) = self.receive(publish)
+                            && tx.send(msg).await.is_err()
+                        {
+                            break;
+                        }
+                    }
                     Ok(_) => {}
                 }
             }
@@ -312,58 +419,6 @@ fn generate_client_id() -> String {
             .unwrap_or_default(),
     );
     format!("sinqtt-{:016x}", hasher.finish())
-}
-
-/// Create the TLS transport from the configured PEM files.
-fn create_tls_transport(config: &MqttConfig) -> Result<Transport, SinqttError> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use std::sync::Arc;
-
-    let tls_error = |what: &str, path: &std::path::Path, e: &dyn std::fmt::Display| {
-        SinqttError::Tls(format!("{what} {}: {e}", path.display()))
-    };
-
-    let cafile = config
-        .cafile
-        .as_ref()
-        .ok_or_else(|| SinqttError::Tls("cafile is required for TLS".to_string()))?;
-
-    let mut roots = rustls::RootCertStore::empty();
-    let ca_certs = CertificateDer::pem_file_iter(cafile)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .map_err(|e| tls_error("cannot read CA certificates from", cafile, &e))?;
-    let (added, _ignored) = roots.add_parsable_certificates(ca_certs);
-    if added == 0 {
-        return Err(SinqttError::Tls(format!(
-            "no valid CA certificate found in {}",
-            cafile.display()
-        )));
-    }
-
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| SinqttError::Tls(e.to_string()))?
-        .with_root_certificates(roots);
-
-    let client_config = match (&config.certfile, &config.keyfile) {
-        (Some(certfile), Some(keyfile)) => {
-            let chain = CertificateDer::pem_file_iter(certfile)
-                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-                .map_err(|e| tls_error("cannot read client certificate from", certfile, &e))?;
-            let key = PrivateKeyDer::from_pem_file(keyfile)
-                .map_err(|e| tls_error("cannot read private key from", keyfile, &e))?;
-            builder
-                .with_client_auth_cert(chain, key)
-                .map_err(|e| SinqttError::Tls(format!("invalid client certificate/key: {e}")))?
-        }
-        _ => builder.with_no_client_auth(),
-    };
-
-    Ok(Transport::tls_with_config(
-        rumqttc::TlsConfiguration::Rustls(Arc::new(client_config)),
-    ))
 }
 
 #[cfg(test)]
@@ -406,105 +461,130 @@ mod tests {
         let stepped_back = later - 5_000_000_000;
         assert_eq!(clock.next(ts(stepped_back)), ts(stepped_back));
     }
-    use std::path::PathBuf;
+
+    #[test]
+    fn test_receive_clock_is_shared() {
+        let clock = ReceiveClock::default();
+        let other = clock.clone();
+        let times: Vec<_> = (0..100).flat_map(|_| [clock.now(), other.now()]).collect();
+        assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 
     fn make_config(host: &str, port: u16) -> MqttConfig {
         MqttConfig {
             host: host.to_string(),
             port,
+            client_id: None,
             username: None,
             password: None,
             cafile: None,
             certfile: None,
             keyfile: None,
+            skip_retained: false,
         }
+    }
+
+    fn make_handler(config: &MqttConfig, connection: usize) -> Result<MqttHandler, SinqttError> {
+        let subscriptions = ["a/#", "b/+"]
+            .map(|filter| Subscription {
+                filter: filter.to_string(),
+                qos: 1,
+            })
+            .to_vec();
+        MqttHandler::new(config, connection, subscriptions, ReceiveClock::default())
+    }
+
+    fn publish(topic: &str, payload: Vec<u8>, retain: bool) -> Publish {
+        let mut publish = Publish::new(topic, QoS::AtLeastOnce, payload);
+        publish.retain = retain;
+        publish
     }
 
     #[test]
     fn test_mqtt_handler_creation() {
-        let config = make_config("localhost", 1883);
-        let topics = vec!["test/#".to_string()];
-        let handler = MqttHandler::new(&config, topics);
-        assert!(handler.is_ok_and(|h| !h.uses_tls()));
+        let handler = make_handler(&make_config("localhost", 1883), 0).expect("handler");
+        assert!(!handler.uses_tls());
+        assert_eq!(handler.subscriptions().len(), 2);
     }
 
     #[test]
     fn test_mqtt_handler_with_auth() {
-        let config = MqttConfig {
+        let mut config = MqttConfig {
             username: Some("user".to_string()),
             password: Some("pass".to_string()),
             ..make_config("localhost", 1883)
         };
-        let handler = MqttHandler::new(&config, vec!["test/+/temp".to_string()]);
-        assert!(handler.is_ok());
+        assert!(make_handler(&config, 0).is_ok());
+        config.password = None;
+        assert!(make_handler(&config, 0).is_ok());
     }
 
     #[test]
-    fn test_mqtt_handler_username_without_password() {
-        let config = MqttConfig {
-            username: Some("user".to_string()),
-            ..make_config("localhost", 1883)
-        };
-        assert!(MqttHandler::new(&config, vec!["a".to_string()]).is_ok());
-    }
-
-    #[test]
-    fn test_mqtt_message_struct() {
-        let msg = MqttMessage {
-            topic: "test/sensor/temp".to_string(),
-            payload: b"25.5".to_vec(),
-            qos: 1,
-            received_at: jiff::Timestamp::UNIX_EPOCH,
+    fn test_client_id_and_session() {
+        let options = |config: &MqttConfig, connection| {
+            let handler = make_handler(config, connection).expect("handler");
+            let options = &handler.eventloop.mqtt_options;
+            (options.client_id(), options.clean_session())
         };
 
-        assert_eq!(msg.topic, "test/sensor/temp");
-        assert_eq!(msg.payload, b"25.5");
-        assert_eq!(msg.qos, 1);
+        let mut config = make_config("localhost", 1883);
+        let (first, clean) = options(&config, 0);
+        assert!(first.starts_with("sinqtt-"));
+        assert!(clean, "nobody returns to the session of a random id");
+        assert_ne!(options(&config, 0).0, first);
+
+        config.client_id = Some("gateway".to_string());
+        assert_eq!(options(&config, 0), ("gateway".to_string(), false));
+        assert_eq!(options(&config, 1), ("gateway-2".to_string(), false));
     }
 
     #[test]
-    fn test_mqtt_handler_multiple_topics() {
-        let config = make_config("localhost", 1883);
-        let topics = vec![
-            "node/+/temperature".to_string(),
-            "node/+/humidity".to_string(),
-            "stat/#".to_string(),
-        ];
-        let handler = MqttHandler::new(&config, topics);
-        assert_eq!(handler.map(|h| h.topics().len()).ok(), Some(3));
+    fn test_receive_skips_too_large_payloads() {
+        let handler = make_handler(&make_config("localhost", 1883), 1).expect("handler");
+        let msg = handler
+            .receive(publish("a/b", vec![b'x'; MAX_PAYLOAD_SIZE], false))
+            .expect("a payload of the largest size is processed");
+        assert_eq!((msg.topic.as_str(), msg.qos, msg.connection), ("a/b", 1, 1));
+        let too_large = publish("a/b", vec![b'x'; MAX_PAYLOAD_SIZE + 1], true);
+        assert!(handler.receive(too_large).is_none());
     }
 
     #[test]
-    fn test_client_ids_are_unique() {
-        let a = generate_client_id();
-        let b = generate_client_id();
-        assert!(a.starts_with("sinqtt-"));
-        assert_ne!(a, b);
+    fn test_receive_skips_retained_messages_if_configured() {
+        let mut config = make_config("localhost", 1883);
+        let handler = make_handler(&config, 0).expect("handler");
+        let msg = handler.receive(publish("a", b"1".to_vec(), true));
+        assert!(msg.is_some_and(|msg| msg.retain));
+
+        config.skip_retained = true;
+        let handler = make_handler(&config, 0).expect("handler");
+        assert!(handler.receive(publish("a", b"1".to_vec(), true)).is_none());
+        assert!(
+            handler
+                .receive(publish("a", b"1".to_vec(), false))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_refused_subscriptions_are_asked_for_again() {
+        let mut handler = make_handler(&make_config("localhost", 1883), 0).expect("handler");
+        let accepted = SubscribeReasonCode::Success(QoS::AtLeastOnce);
+        handler.check_suback(&SubAck::new(
+            1,
+            vec![accepted, SubscribeReasonCode::Failure],
+        ));
+        assert!(!handler.subscribed);
+        handler.check_suback(&SubAck::new(1, vec![accepted, accepted]));
+        assert!(handler.subscribed);
     }
 
     #[test]
     fn test_tls_missing_ca_file_is_error() {
         let config = MqttConfig {
-            cafile: Some(PathBuf::from("/nonexistent/ca.crt")),
+            cafile: Some("/nonexistent/ca.crt".into()),
             ..make_config("localhost", 8883)
         };
-        let result = MqttHandler::new(&config, vec!["test/#".to_string()]);
-        assert!(matches!(result, Err(SinqttError::Tls(_))));
-    }
-
-    #[test]
-    fn test_tls_ca_file_without_certificates_is_error() {
-        use std::io::Write;
-
-        let mut ca = tempfile::NamedTempFile::new().expect("create temp file");
-        ca.write_all(b"not a certificate\n")
-            .expect("write temp file");
-
-        let config = MqttConfig {
-            cafile: Some(ca.path().to_path_buf()),
-            ..make_config("localhost", 8883)
-        };
-        let result = MqttHandler::new(&config, vec!["test/#".to_string()]);
-        assert!(matches!(result, Err(SinqttError::Tls(_))));
+        assert!(matches!(make_handler(&config, 0), Err(SinqttError::Tls(_))));
     }
 }

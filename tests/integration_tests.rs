@@ -5,7 +5,7 @@
 
 use serde_json::json;
 use sinqtt::bridge::{MessageProcessor, Point};
-use sinqtt::config::{FieldConfig, FieldSpec, PointConfig};
+use sinqtt::config::{FieldConfig, FieldSpec, PointConfig, TimestampSource};
 use std::collections::HashMap;
 
 /// Helper to create a simple point config.
@@ -20,6 +20,8 @@ fn make_point_config(
         topic: topic.to_string(),
         bucket: None,
         schedule: None,
+        qos: 1,
+        timestamp: TimestampSource::Payload,
         fields: fields
             .into_iter()
             .map(|(k, v)| (k.to_string(), FieldSpec::Simple(v.to_string())))
@@ -43,6 +45,8 @@ fn make_typed_point_config(
         topic: topic.to_string(),
         bucket: None,
         schedule: None,
+        qos: 1,
+        timestamp: TimestampSource::Payload,
         fields: fields
             .into_iter()
             .map(|(k, v, t)| {

@@ -1,7 +1,7 @@
 //! Value specs from the configuration, parsed once.
 //!
-//! A spec is a literal, a JSONPath (contains `$.`) or an expression (starts
-//! with `=`). Parsing a JSONPath or an expression costs much more than
+//! A spec is a literal, a JSONPath (contains `$.` or starts with `$[`) or an expression
+//! (starts with `=`). Parsing a JSONPath or an expression costs much more than
 //! evaluating it, so the bridge parses every spec when it starts and only
 //! evaluates them for each message.
 
@@ -11,7 +11,91 @@ use jsonpath_rust::parser::model::{JpQuery, Segment, Selector};
 use jsonpath_rust::parser::parse_json_path;
 use jsonpath_rust::query::js_path_process;
 use serde_json::Value;
+use std::borrow::Cow;
 use tracing::{debug, warn};
+
+/// Whether a spec that is not an expression is a JSONPath and not a literal.
+pub(crate) fn is_jsonpath(spec: &str) -> bool {
+    spec.contains("$.") || spec.starts_with("$[")
+}
+
+/// Parse a JSONPath. Unlike the standard (RFC 9535), but like mqtt2influxdb, names can
+/// contain hyphens without quotes: `$.payload.co2-level` is `$.payload['co2-level']`.
+///
+/// # Errors
+///
+/// Returns the parser's message if the path is not valid.
+pub(crate) fn parse_path(path: &str) -> Result<JpQuery, String> {
+    parse_json_path(&quote_hyphenated_names(path)).map_err(|e| e.to_string())
+}
+
+fn quote_hyphenated_names(path: &str) -> Cow<'_, str> {
+    if !path.contains('-') {
+        return Cow::Borrowed(path);
+    }
+    let mut quoted = String::with_capacity(path.len() + 8);
+    let mut rest = path;
+    while let Some(c) = rest.chars().next() {
+        if c == '[' {
+            // Brackets hold quoted names, negative indices and filters.
+            let end = bracket_end(rest);
+            quoted.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        if c != '.' {
+            quoted.push(c);
+            continue;
+        }
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.contains('-') {
+            // A descendant segment keeps its two dots: `..['a-b']`.
+            if quoted.ends_with('.') {
+                quoted.push('.');
+            }
+            quoted.push_str("['");
+            quoted.push_str(name);
+            quoted.push_str("']");
+        } else {
+            quoted.push('.');
+            quoted.push_str(name);
+        }
+        rest = &rest[end..];
+    }
+    Cow::Owned(quoted)
+}
+
+/// Index just past the `]` that closes the bracket at the start of `text`, or its end.
+fn bracket_end(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut chars = text.char_indices();
+    while let Some((index, c)) = chars.next() {
+        match quote {
+            Some(_) if c == '\\' => {
+                chars.next(); // the escaped character
+            }
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return index + 1;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    text.len()
+}
 
 /// A parsed value spec: a literal, a JSONPath or an expression.
 #[derive(Debug, Clone)]
@@ -32,7 +116,7 @@ pub enum ValueSpec {
 
 impl ValueSpec {
     /// Parse a spec: an expression if it starts with `=`, a JSONPath if it
-    /// contains `$.`, and a literal otherwise.
+    /// contains `$.` or starts with `$[`, and a literal otherwise.
     #[must_use]
     pub fn parse(spec: &str) -> Self {
         if spec.is_empty() {
@@ -42,7 +126,7 @@ impl ValueSpec {
                 Ok(expression) => Self::Expression(expression),
                 Err(e) => Self::InvalidExpression(e.to_string()),
             }
-        } else if spec.contains("$.") {
+        } else if is_jsonpath(spec) {
             Self::Path(CompiledPath::parse(spec))
         } else {
             Self::Literal(spec.to_string())
@@ -116,9 +200,9 @@ impl CompiledPath {
     /// Parse a JSONPath. A path that cannot be parsed selects nothing.
     #[must_use]
     pub fn parse(path: &str) -> Self {
-        let query = match parse_json_path(path) {
+        let query = match parse_path(path) {
             Ok(query) => simple_steps(&query).map_or(PathQuery::Query(query), PathQuery::Steps),
-            Err(e) => PathQuery::Invalid(e.to_string()),
+            Err(e) => PathQuery::Invalid(e),
         };
         Self {
             source: path.to_string(),
@@ -363,6 +447,27 @@ mod tests {
     }
 
     #[test]
+    fn names_with_hyphens_need_no_quotes() {
+        for (path, quoted) in [
+            ("$.payload.co2-level", "$.payload['co2-level']"),
+            ("$.a-b.c.d-e[-1].f-g", "$['a-b'].c['d-e'][-1]['f-g']"),
+            ("$..co2-level", "$..['co2-level']"),
+            ("$.payload['a-b'].c", "$.payload['a-b'].c"),
+            ("$.a-b[?@.x == 'it\\'s-]']", "$['a-b'][?@.x == 'it\\'s-]']"),
+            ("$.payload[-1]", "$.payload[-1]"),
+            ("$.a-b[", "$['a-b']["),
+        ] {
+            assert_eq!(quote_hyphenated_names(path), quoted, "{path}");
+        }
+
+        let object = json!({"payload": {"co2-level": 410, "a": {"co2-level": 5}}});
+        let first = |path| CompiledPath::parse(path).first(&object).cloned();
+        assert_eq!(first("$.payload.co2-level"), Some(json!(410)));
+        assert_eq!(first("$.payload.a.co2-level"), Some(json!(5)));
+        assert!(first("$..co2-level").is_some());
+    }
+
+    #[test]
     fn value_spec_kinds() {
         let object = json!({"topic": ["t", "x"], "payload": {"c": 20}});
         assert_eq!(ValueSpec::parse("").evaluate(&object), None);
@@ -374,6 +479,11 @@ mod tests {
             ValueSpec::parse("$.topic[1]").evaluate(&object),
             Some(json!("x"))
         );
+        assert_eq!(
+            ValueSpec::parse("$['topic'][1]").evaluate(&object),
+            Some(json!("x"))
+        );
+        assert_eq!(ValueSpec::parse("$5").evaluate(&object), Some(json!("$5")));
         assert_eq!(
             ValueSpec::parse("= 32 + $.payload.c * 9 / 5").evaluate(&object),
             Some(json!(68.0))

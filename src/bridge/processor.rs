@@ -1,21 +1,25 @@
 //! Message processing pipeline.
 
-use super::http::HttpContentBuilder;
 use super::influxdb::{FieldValue, Point};
+use super::payload::parse_payload;
 use super::spec::{CompiledPath, ValueSpec, as_f64};
-use crate::config::{Base64DecodeConfig, FieldSpec, PointConfig, parse_cron_schedule};
+use super::topics::topic_matches;
+use crate::config::{
+    Base64DecodeConfig, FieldSpec, PointConfig, TimestampSource, parse_cron_schedule,
+};
 use crate::error::SinqttError;
 use base64::Engine;
 use croner::Cron;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use tracing::{debug, warn};
 
 /// Parsed MQTT message ready for processing.
 ///
 /// The message is exposed to JSONPath as an object with the keys `topic`
-/// (list of topic levels), `payload`, `timestamp`, `qos` and, when base64
-/// decoding is configured, `base64decoded`.
+/// (list of topic levels), `payload`, `timestamp`, `qos`, `retain`, for a payload that is
+/// not text `payload_binary`, and, when base64 decoding is configured, `base64decoded`.
 #[derive(Debug, Clone)]
 pub struct ParsedMessage {
     topic: Vec<String>,
@@ -23,6 +27,8 @@ pub struct ParsedMessage {
     base64decoded: Option<HashMap<String, Base64Decoded>>,
     /// JSON object used for JSONPath queries, built once per message.
     object: Value,
+    /// Why a payload that looks like JSON was not parsed as JSON.
+    json_error: Option<String>,
 }
 
 impl ParsedMessage {
@@ -49,6 +55,30 @@ impl ParsedMessage {
     #[must_use]
     pub fn base64decoded(&self) -> Option<&HashMap<String, Base64Decoded>> {
         self.base64decoded.as_ref()
+    }
+
+    /// The time in the `timestamp` of a JSON payload: Unix time in seconds, as mqtt2influxdb
+    /// reads it.
+    ///
+    /// Anything else gives `None`: other types, times in milliseconds (the year 50000),
+    /// and times before 2000, which come from a clock that is not set or from a counter.
+    #[must_use]
+    pub fn payload_timestamp(&self) -> Option<jiff::Timestamp> {
+        const MIN: jiff::Timestamp = jiff::Timestamp::constant(946_684_800, 0);
+        let value = self.object["payload"].get("timestamp")?;
+        let nanos = if let Some(seconds) = value.as_i64() {
+            i128::from(seconds) * 1_000_000_000
+        } else {
+            // A float holds the current time with a precision of about 0.2 µs.
+            let micros = (value.as_f64()? * 1e6).round();
+            micros
+                .is_finite()
+                .then_some(micros as i128)?
+                .checked_mul(1000)?
+        };
+        let timestamp = jiff::Timestamp::from_nanosecond(nanos).ok()?;
+        // InfluxDB stores nanoseconds in 64 bits, which ends in the year 2262.
+        (timestamp >= MIN && i64::try_from(nanos).is_ok()).then_some(timestamp)
     }
 
     /// The JSON object that JSONPath expressions are evaluated against.
@@ -81,11 +111,7 @@ impl MessageProcessor {
         Self { base64 }
     }
 
-    /// Parse an MQTT message into a structured format.
-    ///
-    /// Payloads that are valid JSON are parsed as JSON; anything else is kept
-    /// as a string (invalid UTF-8 is replaced lossily). An empty payload
-    /// becomes `null`.
+    /// Parse an MQTT message that is not a retained one, see [`Self::parse`].
     ///
     /// # Errors
     ///
@@ -96,22 +122,38 @@ impl MessageProcessor {
         payload: &[u8],
         qos: u8,
     ) -> Result<ParsedMessage, SinqttError> {
-        let topic_parts: Vec<String> = topic.split('/').map(String::from).collect();
+        Ok(self.parse(topic, payload, qos, false))
+    }
 
-        let payload_str = String::from_utf8_lossy(payload);
-        let payload_value = if payload_str.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str(&payload_str)
-                .unwrap_or_else(|_| Value::String(payload_str.into_owned()))
-        };
+    /// Parse an MQTT message into a structured format.
+    ///
+    /// Payloads that are valid JSON are parsed as JSON; anything else is kept as a string.
+    /// An empty payload becomes `null`. In JSON, `NaN`, `Infinity` and numbers out of range
+    /// become `null` too, because `InfluxDB` cannot store them.
+    ///
+    /// Of a payload that is not UTF-8, the invalid parts are replaced in the string, and the
+    /// bytes are available as `payload_binary`.
+    #[must_use]
+    pub fn parse(&self, topic: &str, payload: &[u8], qos: u8, retain: bool) -> ParsedMessage {
+        let topic_parts: Vec<String> = topic.split('/').map(String::from).collect();
+        let text = String::from_utf8_lossy(payload);
+        let is_text = matches!(text, Cow::Borrowed(_));
+        let (payload_value, json_error) = parse_payload(text);
 
         let mut object = json!({
             "topic": topic_parts,
             "payload": payload_value,
             "timestamp": null,
             "qos": qos,
+            "retain": retain,
         });
+        if !is_text {
+            object["payload_binary"] = json!({
+                "raw": payload,
+                "hex": hex::encode(payload),
+                "size": payload.len(),
+            });
+        }
 
         let mut base64decoded = None;
         if let Some((config, source)) = &self.base64
@@ -126,12 +168,13 @@ impl MessageProcessor {
             base64decoded = Some(HashMap::from([(config.target.clone(), decoded)]));
         }
 
-        Ok(ParsedMessage {
+        ParsedMessage {
             topic: topic_parts,
             qos,
             base64decoded,
             object,
-        })
+            json_error,
+        }
     }
 
     /// Build a JSON object representing the message for JSONPath queries.
@@ -144,7 +187,7 @@ impl MessageProcessor {
     ///
     /// Supports three modes:
     /// - Expression mode (starts with `=`): Evaluate mathematical expression
-    /// - JSONPath mode (contains `$.`): Extract using JSONPath
+    /// - JSONPath mode (contains `$.` or starts with `$[`): Extract using JSONPath
     /// - Literal mode: Return the spec string as-is
     ///
     /// The spec is parsed on every call; the bridge uses [`CompiledPoint`],
@@ -178,18 +221,11 @@ impl MessageProcessor {
         CompiledPoint::new(config.clone()).build(msg)
     }
 
-    /// Build the HTTP forwarding body (`httpcontent`) for a point configuration.
-    ///
-    /// Returns `None` if no `httpcontent` value could be extracted.
-    #[must_use]
-    pub fn build_http_content(&self, config: &PointConfig, msg: &ParsedMessage) -> Option<Value> {
-        CompiledPoint::new(config.clone()).build_http_content(msg)
-    }
-
     /// Check if a topic matches a subscription filter (`+` and `#` wildcards).
     ///
     /// Topics starting with `$` (such as `$SYS/...`) are not matched by a
-    /// wildcard in the first level, as required by the MQTT specification.
+    /// wildcard in the first level, as required by the MQTT specification. Of a shared
+    /// subscription (`$share/<group>/<filter>`), the filter is compared.
     #[must_use]
     pub fn topic_matches(&self, pattern: &str, topic: &str) -> bool {
         topic_matches(pattern, topic)
@@ -284,11 +320,12 @@ impl CompiledPoint {
             .iter()
             .map(|(name, spec)| CompiledField::new(name.clone(), spec))
             .collect();
-        let httpcontent = config
+        let mut httpcontent: Vec<(String, ValueSpec)> = config
             .httpcontent
             .iter()
             .map(|(key, spec)| (key.clone(), ValueSpec::parse(spec)))
             .collect();
+        httpcontent.sort_by(|(a, _), (b, _)| a.cmp(b));
         let schedule = match config.schedule.as_deref() {
             None => Schedule::Always,
             Some(schedule) => parse_cron_schedule(schedule)
@@ -337,11 +374,18 @@ impl CompiledPoint {
             .filter(|m| !m.is_empty())
         else {
             warn!(
-                "Could not determine measurement name from '{}'",
-                self.config.measurement
+                "Could not determine measurement name from '{}'{}",
+                self.config.measurement,
+                not_json(msg)
             );
             return None;
         };
+        if measurement.starts_with('#') {
+            warn!(
+                "Cannot write measurement '{measurement}': InfluxDB takes a line starting with '#' for a comment"
+            );
+            return None;
+        }
 
         let mut point = Point::new(measurement);
 
@@ -369,62 +413,58 @@ impl CompiledPoint {
         }
 
         if !point.has_fields() {
-            warn!("No fields to write for measurement: {}", point.measurement);
+            warn!(
+                "No fields to write for measurement: {}{}",
+                point.measurement,
+                not_json(msg)
+            );
             return None;
         }
 
         Some(point)
     }
 
-    /// Build the HTTP forwarding body (`httpcontent`) for a message.
-    ///
-    /// Returns `None` if no `httpcontent` value could be extracted.
+    /// The time to store the point with: the one in the payload, unless there is none or
+    /// the configuration says to use the time of receipt.
     #[must_use]
-    pub fn build_http_content(&self, msg: &ParsedMessage) -> Option<Value> {
-        let mut content = HttpContentBuilder::new();
-        for (key, spec) in &self.httpcontent {
-            if let Some(value) = spec.evaluate(&msg.object).filter(|v| !v.is_null()) {
-                content.add_from_json(key, &value);
-            }
+    pub fn timestamp(&self, msg: &ParsedMessage, received_at: jiff::Timestamp) -> jiff::Timestamp {
+        match self.config.timestamp {
+            TimestampSource::Payload => msg.payload_timestamp().unwrap_or(received_at),
+            TimestampSource::Received => received_at,
         }
-        (!content.is_empty()).then(|| content.build_json())
+    }
+
+    /// The values to forward over HTTP (`httpcontent`) for a message, sorted by key. Those
+    /// without a value are left out.
+    #[must_use]
+    pub fn build_http_content(&self, msg: &ParsedMessage) -> Vec<(&str, String)> {
+        self.httpcontent
+            .iter()
+            .filter_map(|(key, spec)| {
+                let value = value_to_string(&spec.evaluate(&msg.object)?)?;
+                Some((key.as_str(), value))
+            })
+            .collect()
     }
 }
 
-/// Check if a topic matches a subscription filter (`+` and `#` wildcards).
-fn topic_matches(pattern: &str, topic: &str) -> bool {
-    if topic.starts_with('$') && (pattern.starts_with('+') || pattern.starts_with('#')) {
-        return false;
-    }
-
-    let mut filter_levels = pattern.split('/');
-    let mut topic_levels = topic.split('/');
-    loop {
-        match (filter_levels.next(), topic_levels.next()) {
-            // Multi-level wildcard matches the parent level and everything below.
-            (Some("#"), _) => return true,
-            (Some("+"), Some(_)) => {}
-            (Some(f), Some(t)) if f == t => {}
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
+/// A hint for messages without values: the payload was meant to be JSON but is not.
+fn not_json(msg: &ParsedMessage) -> String {
+    msg.json_error
+        .as_ref()
+        .map(|e| format!(" (the payload is not valid JSON: {e})"))
+        .unwrap_or_default()
 }
 
 /// Whether a schedule fires within the minute of the given wall-clock time.
 fn fires_within_minute(cron: &Cron, time: jiff::civil::DateTime) -> bool {
-    let Ok(minute_start) = time.with().second(0).subsec_nanosecond(0).build() else {
-        return false;
-    };
-
-    // The schedule matches if its next occurrence (inclusive) falls within
-    // the same minute. This also handles 6-field schedules with seconds.
-    cron.find_next_occurrence(&minute_start, true)
-        .is_ok_and(|next| {
-            next.date() == minute_start.date()
-                && next.hour() == minute_start.hour()
-                && next.minute() == minute_start.minute()
-        })
+    // Any second at which the schedule can fire will do. Looking for the next occurrence
+    // instead takes milliseconds if it is far away.
+    (0..60)
+        .find(|second| cron.pattern.second_match(*second).unwrap_or(false))
+        .and_then(|second| i8::try_from(second).ok())
+        .and_then(|second| time.with().second(second).subsec_nanosecond(0).build().ok())
+        .is_some_and(|time| cron.is_time_matching(&time).unwrap_or(false))
 }
 
 /// Convert a value to the named field type, or `None` if it cannot be converted.
@@ -699,7 +739,7 @@ mod tests {
             Some(&FieldValue::Float(68.0))
         );
         assert_eq!(point.fields.len(), 3);
-        assert_eq!(compiled.build_http_content(&msg), Some(json!({"t": "20"})));
+        assert_eq!(compiled.build_http_content(&msg), [("t", "20".to_string())]);
 
         // The string-based API gives the same result.
         let processor = MessageProcessor::new(None);
@@ -742,5 +782,118 @@ mod tests {
         assert!(processor.schedule_matches_at("0 8 * * 1-5", monday));
         assert!(!processor.schedule_matches_at("0 8 * * 1-5", sunday));
         assert!(processor.schedule_matches_at("0 8 * * MON-FRI", monday));
+    }
+
+    #[test]
+    fn test_schedule_with_seconds_matches_the_whole_minute() {
+        let processor = MessageProcessor::new(None);
+        let at = |hour, minute, second| jiff::civil::date(2026, 12, 14).at(hour, minute, second, 5);
+        assert!(processor.schedule_matches_at("30 0 9 * * *", at(9, 0, 0)));
+        assert!(processor.schedule_matches_at("30 0 9 * * *", at(9, 0, 59)));
+        assert!(!processor.schedule_matches_at("30 0 9 * * *", at(9, 1, 30)));
+        assert!(processor.schedule_matches_at("* * 9 * * *", at(9, 1, 30)));
+        assert!(processor.schedule_matches_at("0 0 9 14 12 * 2026", at(9, 0, 30)));
+        assert!(!processor.schedule_matches_at("0 0 9 14 12 * 2027", at(9, 0, 30)));
+    }
+
+    #[test]
+    fn test_payload_timestamp() {
+        let time = |payload: &str| {
+            parse("t", payload.as_bytes())
+                .payload_timestamp()
+                .map(|t| t.as_nanosecond())
+        };
+        assert_eq!(
+            time(r#"{"timestamp": 1798376214}"#),
+            Some(1_798_376_214_000_000_000)
+        );
+        assert_eq!(
+            time(r#"{"timestamp": 1798376214.123456}"#),
+            Some(1_798_376_214_123_456_000)
+        );
+        for payload in [
+            r#"{"v": 1}"#,
+            r#"{"timestamp": "1798376214"}"#,
+            r#"{"timestamp": null}"#,
+            r#"{"timestamp": true}"#,
+            // Milliseconds, a counter, a negative number, and out of any range.
+            r#"{"timestamp": 1798376214000}"#,
+            r#"{"timestamp": 86400}"#,
+            r#"{"timestamp": -1798376214}"#,
+            r#"{"timestamp": 1e300}"#,
+            r#"{"timestamp": 18446744073709551615}"#,
+            "1798376214",
+            r#"[{"timestamp": 1798376214}]"#,
+        ] {
+            assert_eq!(time(payload), None, "{payload}");
+        }
+    }
+
+    #[test]
+    fn test_timestamp_source() {
+        let received = jiff::Timestamp::constant(1_800_000_000, 5);
+        let sent = jiff::Timestamp::constant(1_798_376_214, 0);
+        let mut config = point_config(json!({
+            "measurement": "m", "topic": "t", "fields": {"v": "$.payload.v"}
+        }));
+        let with = parse("t", br#"{"v": 1, "timestamp": 1798376214}"#);
+        let without = parse("t", br#"{"v": 1}"#);
+
+        let point = CompiledPoint::new(config.clone());
+        assert_eq!(point.timestamp(&with, received), sent);
+        assert_eq!(point.timestamp(&without, received), received);
+
+        config.timestamp = TimestampSource::Received;
+        let point = CompiledPoint::new(config);
+        assert_eq!(point.timestamp(&with, received), received);
+    }
+
+    #[test]
+    fn test_binary_payload() {
+        let msg = parse("t", &[0x01, 0xff, 0x02]);
+        assert_eq!(
+            msg.as_value()["payload_binary"],
+            json!({"raw": [1, 255, 2], "hex": "01ff02", "size": 3})
+        );
+        let text = parse("t", "příliš".as_bytes());
+        assert!(text.as_value().get("payload_binary").is_none());
+    }
+
+    #[test]
+    fn test_retain_is_available() {
+        let processor = MessageProcessor::new(None);
+        let msg = processor.parse("t", b"1", 0, true);
+        assert_eq!(processor.get_value("$.retain", &msg), Some(json!(true)));
+    }
+
+    #[test]
+    fn test_measurement_starting_with_hash_is_refused() {
+        // InfluxDB would skip the line as a comment and still confirm the write.
+        let processor = MessageProcessor::new(None);
+        let config = point_config(json!({
+            "measurement": "$.payload.name", "topic": "t", "fields": {"v": "$.payload.v"}
+        }));
+        let build = |payload: &[u8]| processor.build_point(&config, &parse("t", payload));
+        assert!(build(br##"{"name": "#1 pump", "v": 5}"##).is_none());
+        assert!(build(br##"{"name": "pump #1", "v": 5}"##).is_some());
+    }
+
+    #[test]
+    fn test_nan_in_json_does_not_lose_the_other_values() {
+        let config = point_config(json!({
+            "measurement": "m",
+            "topic": "t",
+            "fields": {"temp": "$.payload.temp", "hum": "$.payload.hum"}
+        }));
+        let line = |payload: &[u8]| {
+            CompiledPoint::new(config.clone())
+                .build(&parse("t", payload))
+                .map(|p| p.to_line_protocol())
+        };
+        assert_eq!(
+            line(br#"{"temp": NaN, "hum": 40}"#).as_deref(),
+            Some("m hum=40i")
+        );
+        assert_eq!(line(br#"{"temp": 21, "hum": 40"#), None);
     }
 }

@@ -1,20 +1,24 @@
 //! HTTP forwarding for webhook support.
 
-use super::influxdb::http_client;
-use crate::config::HttpConfig;
+use super::influxdb::{http_client, shorten};
+use crate::config::{HttpConfig, HttpFormat};
 use crate::error::{SinqttError, error_chain};
-use reqwest::Client;
+use form_urlencoded::Serializer;
+use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
+use reqwest::{Client, Method, Url};
 use serde_json::Value;
-use std::collections::HashMap;
-use tokio::sync::mpsc;
+use std::cell::Cell;
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, warn};
 
 /// HTTP forwarder for sending data to webhooks.
 pub struct HttpForwarder {
     client: Client,
-    destination: String,
+    destination: Url,
     action: HttpAction,
+    format: HttpFormat,
     username: Option<String>,
     password: Option<String>,
 }
@@ -26,22 +30,22 @@ pub enum HttpAction {
     Post,
     Put,
     Patch,
-}
-
-impl std::str::FromStr for HttpAction {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "post" => Ok(Self::Post),
-            "put" => Ok(Self::Put),
-            "patch" => Ok(Self::Patch),
-            _ => Err(()),
-        }
-    }
+    Get,
+    Delete,
+    Head,
 }
 
 impl HttpAction {
+    /// All supported actions.
+    pub const ALL: &'static [Self] = &[
+        Self::Post,
+        Self::Put,
+        Self::Patch,
+        Self::Get,
+        Self::Delete,
+        Self::Head,
+    ];
+
     /// Get the action name as a string.
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
@@ -49,7 +53,33 @@ impl HttpAction {
             Self::Post => "POST",
             Self::Put => "PUT",
             Self::Patch => "PATCH",
+            Self::Get => "GET",
+            Self::Delete => "DELETE",
+            Self::Head => "HEAD",
         }
+    }
+
+    const fn method(self) -> Method {
+        match self {
+            Self::Post => Method::POST,
+            Self::Put => Method::PUT,
+            Self::Patch => Method::PATCH,
+            Self::Get => Method::GET,
+            Self::Delete => Method::DELETE,
+            Self::Head => Method::HEAD,
+        }
+    }
+}
+
+impl std::str::FromStr for HttpAction {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .find(|action| action.as_str().eq_ignore_ascii_case(s))
+            .copied()
+            .ok_or(())
     }
 }
 
@@ -58,29 +88,28 @@ impl HttpForwarder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the action is not `post`, `put` or `patch`
-    /// (case-insensitive), or the HTTP client cannot be created.
+    /// Returns an error if the destination or the action (case-insensitive) is not valid,
+    /// or the HTTP client cannot be created.
     pub fn new(config: &HttpConfig) -> Result<Self, SinqttError> {
         let action = config.action.parse().map_err(|()| {
-            SinqttError::HttpForward(format!(
-                "unsupported HTTP action '{}' (expected post, put or patch)",
-                config.action
-            ))
+            SinqttError::HttpForward(format!("unsupported HTTP action '{}'", config.action))
         })?;
 
         Ok(Self {
             client: http_client(Policy::default())?,
-            destination: config.destination.clone(),
+            destination: config.destination_url()?,
             action,
+            format: config.format,
             username: config.username.clone(),
             password: config.password.clone(),
         })
     }
 
-    /// Get the destination URL.
+    /// The destination without its path, query and credentials, for the log. The address of
+    /// a webhook is often the only secret that protects it.
     #[must_use]
-    pub fn destination(&self) -> &str {
-        &self.destination
+    pub fn destination(&self) -> String {
+        self.destination.origin().ascii_serialization()
     }
 
     /// Get the HTTP action.
@@ -95,22 +124,43 @@ impl HttpForwarder {
         self.username.is_some()
     }
 
-    /// Forward JSON data to the configured destination.
+    /// Send a request body to the configured destination.
     ///
     /// # Errors
     ///
     /// Returns an error if the HTTP request fails or the server returns an error status.
-    pub async fn forward_json(&self, data: &Value) -> Result<(), SinqttError> {
-        debug!(
-            "Forwarding JSON to {} via {}",
-            self.destination,
-            self.action.as_str()
-        );
+    pub async fn forward(&self, body: String) -> Result<(), SinqttError> {
+        let target = format!("HTTP {} to {}", self.action.as_str(), self.destination());
 
-        let request = self.build_request();
-        let response = request.json(data).send().await?;
+        let mut request = self
+            .client
+            .request(self.action.method(), self.destination.clone())
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static(self.format.content_type()),
+            )
+            .body(body);
+        // Add basic auth if configured (the password is optional)
+        if let Some(username) = &self.username {
+            request = request.basic_auth(username, self.password.as_ref());
+        }
 
-        self.handle_response(response).await
+        let response = request.send().await.map_err(|e| {
+            SinqttError::HttpForward(format!(
+                "{target} failed: {}",
+                error_chain(&e.without_url())
+            ))
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            debug!("{target} successful: {status}");
+            return Ok(());
+        }
+        let answer = response.text().await.unwrap_or_default();
+        Err(SinqttError::HttpForward(format!(
+            "{target} failed: {status} - {}",
+            shorten(&answer)
+        )))
     }
 
     /// Forward queued data in order until the queue is closed and empty.
@@ -118,111 +168,103 @@ impl HttpForwarder {
     ///
     /// Runs in its own task, so that a slow destination holds up neither
     /// message processing nor `InfluxDB` writes.
-    pub async fn run(self, mut queue: mpsc::Receiver<Value>) {
-        while let Some(data) = queue.recv().await {
-            if let Err(e) = self.forward_json(&data).await {
-                warn!("HTTP forward failed: {}", error_chain(&e));
+    pub async fn run(self, mut queue: mpsc::Receiver<PendingForward>) {
+        while let Some(PendingForward { body, _memory }) = queue.recv().await {
+            if let Err(e) = self.forward(body).await {
+                warn!("{e}");
             }
         }
     }
+}
 
-    /// Build the base request with method and auth.
-    fn build_request(&self) -> reqwest::RequestBuilder {
-        let mut request = match self.action {
-            HttpAction::Post => self.client.post(&self.destination),
-            HttpAction::Put => self.client.put(&self.destination),
-            HttpAction::Patch => self.client.patch(&self.destination),
-        };
+/// A request body waiting to be sent.
+#[derive(Debug)]
+pub struct PendingForward {
+    body: String,
+    /// The part of the queue's memory limit that the body takes, free again when dropped.
+    _memory: OwnedSemaphorePermit,
+}
 
-        // Add basic auth if configured (the password is optional)
-        if let Some(username) = &self.username {
-            request = request.basic_auth(username, self.password.as_ref());
-        }
+/// Create the queue between message processing and [`HttpForwarder::run`]. It holds at most
+/// `max_requests` requests with at most `max_bytes` bytes in total.
+#[must_use]
+pub fn forward_queue(
+    format: HttpFormat,
+    max_requests: usize,
+    max_bytes: usize,
+) -> (ForwardQueue, mpsc::Receiver<PendingForward>) {
+    let (sender, receiver) = mpsc::channel(max_requests);
+    let queue = ForwardQueue {
+        sender,
+        memory: Arc::new(Semaphore::new(max_bytes)),
+        format,
+        dropped: Cell::new(0),
+    };
+    (queue, receiver)
+}
 
-        request
-    }
+/// Sends values to the HTTP forwarder's task without waiting for it.
+pub struct ForwardQueue {
+    sender: mpsc::Sender<PendingForward>,
+    memory: Arc<Semaphore>,
+    format: HttpFormat,
+    /// Requests dropped since the queue became full.
+    dropped: Cell<u64>,
+}
 
-    /// Handle the HTTP response.
-    async fn handle_response(&self, response: reqwest::Response) -> Result<(), SinqttError> {
-        let status = response.status();
+impl ForwardQueue {
+    /// Queue the values as one request, or drop it if the queue is full.
+    pub fn push(&self, content: &[(&str, String)]) {
+        let body = self.format.encode(content);
+        let queued = u32::try_from(body.len())
+            .ok()
+            .and_then(|size| Arc::clone(&self.memory).try_acquire_many_owned(size).ok())
+            .is_some_and(|_memory| {
+                self.sender
+                    .try_send(PendingForward { body, _memory })
+                    .is_ok()
+            });
 
-        if status.is_success() {
-            debug!("HTTP forward successful: {}", status);
-            Ok(())
+        let dropped = self.dropped.get();
+        if queued {
+            if dropped > 0 {
+                warn!("HTTP forwarding continues; {dropped} forwards were dropped");
+                self.dropped.set(0);
+            }
         } else {
-            let body = response.text().await.unwrap_or_default();
-            Err(SinqttError::HttpForward(format!(
-                "HTTP {} to {} failed: {} - {}",
-                self.action.as_str(),
-                self.destination,
-                status,
-                body.trim()
-            )))
+            // Logged once, not for every message while the destination is slow.
+            if dropped == 0 {
+                let waiting = self.sender.max_capacity() - self.sender.capacity();
+                warn!(
+                    "HTTP destination is too slow, {waiting} forwards are waiting: dropping new ones"
+                );
+            }
+            self.dropped.set(dropped + 1);
         }
     }
 }
 
-/// Builder for extracting and formatting HTTP content from messages.
-#[derive(Debug, Clone)]
-pub struct HttpContentBuilder {
-    content: HashMap<String, String>,
-}
-
-impl HttpContentBuilder {
-    /// Create a new HTTP content builder.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            content: HashMap::new(),
+impl HttpFormat {
+    const fn content_type(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::Form => "application/x-www-form-urlencoded",
         }
     }
 
-    /// Add a field to the content.
-    pub fn add(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
-        self.content.insert(key.into(), value.into());
-        self
-    }
-
-    /// Add a field from a JSON value.
-    pub fn add_from_json(&mut self, key: impl Into<String>, value: &Value) -> &mut Self {
-        let string_value = match value {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::Null => String::new(),
-            _ => value.to_string(),
-        };
-        self.content.insert(key.into(), string_value);
-        self
-    }
-
-    /// Check if the content is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.content.is_empty()
-    }
-
-    /// Build the content as a `HashMap`.
-    #[must_use]
-    pub fn build(self) -> HashMap<String, String> {
-        self.content
-    }
-
-    /// Build the content as a JSON Value.
-    #[must_use]
-    pub fn build_json(self) -> Value {
-        let map: serde_json::Map<String, Value> = self
-            .content
-            .into_iter()
-            .map(|(k, v)| (k, Value::String(v)))
-            .collect();
-        Value::Object(map)
-    }
-}
-
-impl Default for HttpContentBuilder {
-    fn default() -> Self {
-        Self::new()
+    fn encode(self, content: &[(&str, String)]) -> String {
+        match self {
+            Self::Json => {
+                let object: serde_json::Map<String, Value> = content
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), Value::from(value.as_str())))
+                    .collect();
+                Value::Object(object).to_string()
+            }
+            Self::Form => Serializer::new(String::new())
+                .extend_pairs(content)
+                .finish(),
+        }
     }
 }
 
@@ -232,152 +274,72 @@ mod tests {
 
     fn make_config(action: &str) -> HttpConfig {
         HttpConfig {
-            destination: "http://example.com/webhook".to_string(),
+            destination: "https://user:pass@hooks.example.com:8443/services/SECRET?key=SECRET"
+                .to_string(),
             action: action.to_string(),
+            format: HttpFormat::Json,
             username: None,
             password: None,
         }
     }
 
-    fn make_config_with_auth(action: &str, username: &str, password: &str) -> HttpConfig {
-        HttpConfig {
-            destination: "http://example.com/webhook".to_string(),
-            action: action.to_string(),
-            username: Some(username.to_string()),
-            password: Some(password.to_string()),
+    #[test]
+    fn test_action_names() {
+        for action in HttpAction::ALL {
+            assert_eq!(action.as_str().parse(), Ok(*action));
+            assert_eq!(action.as_str().to_lowercase().parse(), Ok(*action));
+            assert_eq!(action.method().as_str(), action.as_str());
         }
+        assert!("unknown".parse::<HttpAction>().is_err());
+        assert!(HttpForwarder::new(&make_config("unknown")).is_err());
     }
 
     #[test]
-    fn test_http_forwarder_creation_post() {
-        let config = make_config("post");
-        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
-
-        assert_eq!(forwarder.destination(), "http://example.com/webhook");
-        assert_eq!(forwarder.action(), HttpAction::Post);
+    fn test_forwarder_hides_the_secret_part_of_the_destination() {
+        let forwarder = HttpForwarder::new(&make_config("Put")).expect("forwarder");
+        assert_eq!(forwarder.destination(), "https://hooks.example.com:8443");
+        assert_eq!(forwarder.action(), HttpAction::Put);
         assert!(!forwarder.has_auth());
     }
 
     #[test]
-    fn test_http_forwarder_creation_put() {
-        let config = make_config("put");
-        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
-
-        assert_eq!(forwarder.action(), HttpAction::Put);
+    fn test_encode() {
+        let content = [("a b", "1&2".to_string()), ("t", "21.5".to_string())];
+        assert_eq!(
+            HttpFormat::Json.encode(&content),
+            r#"{"a b":"1&2","t":"21.5"}"#
+        );
+        assert_eq!(HttpFormat::Form.encode(&content), "a+b=1%262&t=21.5");
     }
 
     #[test]
-    fn test_http_forwarder_creation_patch() {
-        let config = make_config("patch");
-        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
+    fn test_queue_drops_new_requests_when_full() {
+        let (queue, mut receiver) = forward_queue(HttpFormat::Form, 2, 1000);
+        let push = |value: &str| queue.push(&[("v", value.to_string())]);
+        for value in ["1", "2", "3", "4"] {
+            push(value);
+        }
+        assert_eq!(queue.dropped.get(), 2);
+        assert_eq!(receiver.try_recv().expect("first").body, "v=1");
 
-        assert_eq!(forwarder.action(), HttpAction::Patch);
+        // Once there is room, forwarding continues.
+        push("5");
+        assert_eq!(queue.dropped.get(), 0);
+        assert_eq!(receiver.try_recv().expect("second").body, "v=2");
+        assert_eq!(receiver.try_recv().expect("third").body, "v=5");
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
-    fn test_http_forwarder_case_insensitive() {
-        let config = make_config("POST");
-        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
-        assert_eq!(forwarder.action(), HttpAction::Post);
-
-        let config = make_config("Put");
-        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
-        assert_eq!(forwarder.action(), HttpAction::Put);
-
-        let config = make_config("PATCH");
-        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
-        assert_eq!(forwarder.action(), HttpAction::Patch);
-    }
-
-    #[test]
-    fn test_http_forwarder_unknown_action_is_error() {
-        let config = make_config("unknown");
-        assert!(HttpForwarder::new(&config).is_err());
-    }
-
-    #[test]
-    fn test_http_forwarder_with_auth() {
-        let config = make_config_with_auth("post", "user", "secret");
-        let forwarder = HttpForwarder::new(&config).expect("valid forwarder config");
-
-        assert!(forwarder.has_auth());
-    }
-
-    #[test]
-    fn test_http_action_as_str() {
-        assert_eq!(HttpAction::Post.as_str(), "POST");
-        assert_eq!(HttpAction::Put.as_str(), "PUT");
-        assert_eq!(HttpAction::Patch.as_str(), "PATCH");
-    }
-
-    #[test]
-    fn test_http_action_from_str() {
-        assert_eq!("post".parse(), Ok(HttpAction::Post));
-        assert_eq!("put".parse(), Ok(HttpAction::Put));
-        assert_eq!("patch".parse(), Ok(HttpAction::Patch));
-        assert!("get".parse::<HttpAction>().is_err());
-        assert!("delete".parse::<HttpAction>().is_err());
-    }
-
-    #[test]
-    fn test_http_content_builder_basic() {
-        let mut builder = HttpContentBuilder::new();
-        builder.add("key1", "value1");
-        builder.add("key2", "value2");
-
-        let content = builder.build();
-
-        assert_eq!(content.get("key1"), Some(&"value1".to_string()));
-        assert_eq!(content.get("key2"), Some(&"value2".to_string()));
-    }
-
-    #[test]
-    fn test_http_content_builder_from_json() {
-        let mut builder = HttpContentBuilder::new();
-        builder.add_from_json("string", &serde_json::json!("hello"));
-        builder.add_from_json("number", &serde_json::json!(42));
-        builder.add_from_json("float", &serde_json::json!(3.15));
-        builder.add_from_json("bool", &serde_json::json!(true));
-        builder.add_from_json("null", &serde_json::json!(null));
-
-        let content = builder.build();
-
-        assert_eq!(content.get("string"), Some(&"hello".to_string()));
-        assert_eq!(content.get("number"), Some(&"42".to_string()));
-        assert_eq!(content.get("float"), Some(&"3.15".to_string()));
-        assert_eq!(content.get("bool"), Some(&"true".to_string()));
-        assert_eq!(content.get("null"), Some(&"".to_string()));
-    }
-
-    #[test]
-    fn test_http_content_builder_is_empty() {
-        let builder = HttpContentBuilder::new();
-        assert!(builder.is_empty());
-
-        let mut builder = HttpContentBuilder::new();
-        builder.add("key", "value");
-        assert!(!builder.is_empty());
-    }
-
-    #[test]
-    fn test_http_content_builder_build_json() {
-        let mut builder = HttpContentBuilder::new();
-        builder.add("key1", "value1");
-        builder.add("key2", "value2");
-
-        let json = builder.build_json();
-
-        assert!(json.is_object());
-        assert_eq!(json["key1"], serde_json::json!("value1"));
-        assert_eq!(json["key2"], serde_json::json!("value2"));
-    }
-
-    #[test]
-    fn test_http_content_builder_chaining() {
-        let mut builder = HttpContentBuilder::new();
-        builder.add("a", "1").add("b", "2").add("c", "3");
-
-        let content = builder.build();
-        assert_eq!(content.len(), 3);
+    fn test_queue_limits_memory() {
+        let (queue, mut receiver) = forward_queue(HttpFormat::Form, 100, 250);
+        let large = [("v", "x".repeat(98))];
+        for _ in 0..3 {
+            queue.push(&large);
+        }
+        assert_eq!(queue.dropped.get(), 1);
+        drop(receiver.try_recv().expect("first"));
+        queue.push(&large);
+        assert_eq!(queue.dropped.get(), 0);
     }
 }

@@ -24,33 +24,38 @@ bounded queue from the processing task.
 | `src/config/types.rs` | Configuration structs and lenient deserializers (ports and booleans from strings) |
 | `src/config/loader.rs` | YAML loading and `${VAR}` / `${VAR:default}` expansion |
 | `src/config/validation.rs` | All configuration checks (also run by `--test`), cron parsing |
-| `src/bridge/mqtt.rs` | MQTT connection, TLS, reconnection, unique receive timestamps |
-| `src/bridge/processor.rs` | Payload parsing, type conversion, topic and schedule matching, `CompiledPoint` (building points) |
+| `src/tls.rs` | TLS configuration of the MQTT connection |
+| `src/bridge/mqtt.rs` | MQTT connection, reconnection, sessions, unique receive timestamps |
+| `src/bridge/topics.rs` | Matching topics, and dividing overlapping filters among connections |
+| `src/bridge/payload.rs` | Parsing payloads as JSON, tolerating `NaN` and similar values |
+| `src/bridge/processor.rs` | Messages, type conversion, schedule matching, `CompiledPoint` (building points) |
 | `src/bridge/spec.rs` | Value specs (literal, JSONPath, expression) parsed once; simple JSONPaths read directly |
 | `src/bridge/influxdb.rs` | Points, line protocol escaping, v3/v2 write API, error classification |
-| `src/bridge/batch.rs` | Write buffer, batching, retries, splitting rejected v2 batches |
-| `src/bridge/http.rs` | HTTP forwarding, in its own task |
+| `src/bridge/batch.rs` | Write buffer, a writer for each bucket, batch size, retries, splitting rejected v2 batches |
+| `src/bridge/http.rs` | HTTP forwarding, in its own task, and its queue |
 | `src/expr/` | Expression language (`parser.rs`, `evaluator.rs`) |
 | `src/error.rs` | Error types (`SinqttError`, `ConfigError`, `ExpressionError`) and `error_chain` |
-| `tests/` | Integration tests, fixtures and `stress_test.sh` |
+| `tests/` | Integration tests, fixtures and `stress_test.sh`; `broker_tests.rs` runs the binary with Mosquitto |
 | `bench/telegraf/` | Benchmark against Telegraf: same pipeline, memory, CPU and burst throughput |
 | `examples/quickstart/` | Docker Compose example with Mosquitto and InfluxDB 3 Core, shown in README.md |
 | `Dockerfile`, `.github/workflows/docker.yml` | Docker image packaging the Linux release binaries |
+| `.github/actions/build-linux/`, `.github/scripts/` | Building the Linux binaries for an old glibc and checking them; choosing image tags |
 
 ## Commands
 
 ```bash
 cargo build
 cargo test
+cargo test --test broker_tests -- --ignored   # needs mosquitto and mosquitto_pub
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 cargo audit
 cargo run -- -c tests/fixtures/sample-config.yml --test
 ```
 
-CI runs formatting, Clippy, tests on Linux, macOS and Windows, `cargo audit`, and cross
-builds for `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`
-(`cross build --release --target <target>`). All of them must pass before merging.
+CI runs formatting, Clippy, tests on Linux, macOS and Windows, the tests with a broker on Linux,
+`cargo audit`, and builds the three Linux binaries with `cargo zigbuild` for glibc 2.28. All of
+them must pass before merging.
 
 ## Code rules
 
@@ -76,18 +81,32 @@ builds for `aarch64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`
 
 Each of these is covered by tests and fixed a real bug:
 
-- Every MQTT message gets a distinct, increasing timestamp (`UniqueClock`). InfluxDB keeps only
-  one point per series and timestamp, so equal timestamps overwrite data.
+- Every MQTT message gets a distinct, increasing time of receipt (`ReceiveClock`, shared by all
+  connections). InfluxDB keeps only one point per series and timestamp, so equal timestamps
+  overwrite data. A valid `timestamp` in the payload takes precedence, unless the point has
+  `timestamp: received`.
+- Each point is written once for a message, even if topic filters overlap. Brokers may deliver a
+  copy for each matching subscription, so `SubscriptionPlan` leaves out covered filters and puts
+  partly overlapping ones on separate connections. Each point uses the messages of one connection.
+- A message over `MAX_PAYLOAD_SIZE` is skipped, but the connection must survive it: rumqttc ends
+  the connection at a packet over its limit, and a retained one would end it again each time.
+- Subscribe again after a reconnection only if the broker did not resume the session, because it
+  sends all retained messages for each new subscription.
 - Line protocol escaping includes `\n`, `\r` and `\t`, which prevents injecting points
   through tag values. Trailing backslashes are removed and backslashes before an escaped
   character are doubled; otherwise a value such as `x\` swallows the next tag.
-- Writes use `/api/v3/write_lp` and switch to `/api/v2/write` on HTTP 404 or 405, and on
-  HTTP 200, which InfluxDB 2 sends with the page of its web interface.
-  Connection errors, 429 and 5xx are retried (`InfluxDbUnavailable`). Responses 400 and 422
-  mean rejected data (`InfluxDbRejected`); with the v2 API, the batch is split to isolate
-  the bad lines. Response 413 (`InfluxDbTooLarge`) splits the batch with either API. Other
-  errors drop the batch and are logged. The buffer holds at most `MAX_BUFFERED_LINES` and
-  drops the oldest lines beyond that.
+- Only HTTP 204 is a successful write. Writes use `/api/v3/write_lp` and switch to
+  `/api/v2/write` on HTTP 404 or 405, and on HTTP 200, which InfluxDB 2 sends with the page of its
+  web interface. After the first success the API does not change any more.
+- Points are dropped only if InfluxDB says that their data is wrong (400 and 422) or a single one
+  is too large (413). With any other failure they go back to the buffer: a wrong token, a missing
+  bucket or an unknown answer says nothing about the data.
+- InfluxDB 2 answers 422 with "partial write" after storing the valid points, and 400 with the
+  lines it cannot parse. Otherwise a rejected v2 batch is split, at most `MAX_SPLITS` times.
+- A batch that times out or gives a server error is sent again in smaller parts, and a single
+  line that keeps failing goes to the end of the queue. Buckets do not wait for each other.
+- The buffer holds at most `MAX_BUFFERED_LINES` and `MAX_BUFFERED_BYTES`, and drops the oldest
+  lines beyond that.
 - The InfluxDB client follows only redirects 307 and 308. The others turn the write into a
   GET, and the page that answers it would pass for a stored write.
 - A token that cannot be sent in an HTTP header is a configuration error, not an outage to
@@ -96,6 +115,10 @@ Each of these is covered by tests and fixed a real bug:
   the day of month and the weekday to match when both are restricted.
 - Expressions use `f64` arithmetic: `/` is true division, `^` is right-associative, and
   `-2 ^ 2` is `-4`. `log(x)` is the natural logarithm, as in mqtt2influxdb.
+- The address of the HTTP destination and the passwords in URLs are never logged or shown in
+  errors: a webhook address is often the only secret that protects it.
+- `NaN`, infinite numbers and broken surrogate pairs in a JSON payload cost only their own value.
+- A measurement starting with `#` is refused, because InfluxDB confirms the line but skips it.
 - `${VAR}` is expanded in values only, never in keys, and expanded values are not expanded
   again.
 
@@ -104,6 +127,8 @@ Each of these is covered by tests and fixed a real bug:
 - Keep everything on the latest stable versions: `rust-version` in Cargo.toml is the current
   stable Rust, crates are at their latest releases (`cargo update`, `cargo outdated`), and
   GitHub Actions use their latest major versions. Dependabot opens weekly update PRs.
+- Actions are pinned by commit with the version in a comment, and the tools that build the Linux
+  binaries by hash in `.github/build-requirements.txt`. Dependabot updates both.
 - `cargo audit` must pass. An advisory may be ignored only in `.cargo/audit.toml`, with a
   comment explaining why it does not affect sinqtt.
 - The project is MIT-licensed: use maintained crates with permissive licences (MIT,
@@ -115,8 +140,9 @@ Each of these is covered by tests and fixed a real bug:
 
 - Unit tests live next to the code in `#[cfg(test)]` modules; integration tests are in
   `tests/`. Add tests for new behaviour, and a regression test for every bug fix.
-- `tests/influxdb_writer_tests.rs` runs a small mock HTTP server for testing the InfluxDB
-  writer (API selection, partial writes, retries, batching) without a real InfluxDB.
+- `tests/common/mod.rs` is a small mock HTTP server. `tests/influxdb_writer_tests.rs` uses it to
+  test the InfluxDB writer (API selection, partial writes, retries, batching) without a real
+  InfluxDB, and `tests/broker_tests.rs` to test the whole binary with a real Mosquitto.
 - After changes to message processing, compare the CPU per message with
   `bench/telegraf/cpu.sh` (instructions retired, before and after, in the same session); see
   `bench/telegraf/README.md`. It needs macOS, Mosquitto, InfluxDB 3 Core and Telegraf.
@@ -132,12 +158,16 @@ Each of these is covered by tests and fixed a real bug:
 - Document user-visible changes in README.md and in CHANGELOG.md
   ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format).
 - To release: set the version in Cargo.toml (Cargo.lock follows), add a
-  `## [x.y.z] - YYYY-MM-DD` section to CHANGELOG.md, merge, then push the tag `vx.y.z`. The
-  release workflow checks that the tag matches Cargo.toml and that the changelog section
-  exists, builds the binaries for six platforms, publishes the release with the
-  changelog section as its notes, and then publishes the Docker image
-  `ghcr.io/hardwario/sinqtt` and the crate on crates.io (trusted publishing, no token). Run
-  `docker.yml` by hand to publish the image of an earlier tag.
+  `## [x.y.z] - YYYY-MM-DD` section to CHANGELOG.md, merge, then push the tag `vx.y.z` for the
+  merged commit. The release workflow checks that the tag matches Cargo.toml, that the changelog
+  section exists, that the commit is on `main` and that CI passed for it, and builds the binaries
+  for six platforms. After an approval (environment `release`), it publishes the release with the
+  changelog section as its notes, the Docker image `ghcr.io/hardwario/sinqtt`, and the crate on
+  crates.io (trusted publishing, no token).
+- Jobs with a token for publishing must not compile anything: build scripts of dependencies
+  could read or request it.
+- Run `docker.yml` by hand to publish the image of an earlier tag. `latest`, the major and the
+  minor tag move only to newer releases.
 - Never commit secrets. Configuration files and fixtures take tokens and passwords from
   environment variables (`${INFLUXDB_TOKEN}`).
 - Do not commit tool-specific agent files (for example `CLAUDE.md`, `.claude/`, `.cursor/`).
