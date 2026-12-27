@@ -1,5 +1,6 @@
 //! MQTT client handler.
 
+use super::leftovers::Leftovers;
 use super::topics::{Subscription, SubscriptionPlan};
 use crate::config::MqttConfig;
 use crate::error::SinqttError;
@@ -154,12 +155,15 @@ pub struct MqttHandler {
     eventloop: EventLoop,
     connection: usize,
     subscriptions: Vec<Subscription>,
-    /// Topic filters of the configuration that this connection does not subscribe to.
+    /// Topic filters of the configuration that this connection does not subscribe to, until
+    /// they are removed from the session.
     other_filters: Vec<String>,
     /// The broker accepted all subscriptions, so it knows them if it resumes the session.
     subscribed: bool,
     /// Set if the broker keeps the session, and so repeats unacknowledged messages.
     unconfirmed: Option<Unconfirmed>,
+    /// Set if the session can have subscriptions from an earlier configuration.
+    leftovers: Option<Leftovers>,
     /// Acknowledgements do not reach the broker any more.
     disconnected: bool,
     skip_retained: bool,
@@ -223,6 +227,7 @@ impl MqttHandler {
             other_filters: plan.other_filters(connection),
             subscribed: false,
             unconfirmed: config.client_id.is_some().then(Unconfirmed::default),
+            leftovers: config.client_id.is_some().then(Leftovers::default),
             disconnected: false,
             skip_retained: config.skip_retained,
             clock,
@@ -254,8 +259,15 @@ impl MqttHandler {
         self.eventloop.pending.clear();
         if resumed {
             self.accept_releases();
+            if self.leftovers.as_mut().is_some_and(|l| !l.reconnected()) {
+                warn!(
+                    "The connection ended twice while subscriptions from an earlier configuration were being removed, so they are left. If messages are stored twice, use a new client_id"
+                );
+                self.leftovers = None;
+            }
         } else {
             self.subscribed = false;
+            self.leftovers = None;
             if let Some(unconfirmed) = &mut self.unconfirmed {
                 unconfirmed.clear();
             }
@@ -264,17 +276,19 @@ impl MqttHandler {
             // Subscribing again would only make the broker send all retained messages again.
             debug!("The broker resumed the session with its subscriptions");
         } else {
-            self.subscribe(resumed);
+            self.subscribe();
+        }
+        // After subscribing, so that no message is missed between the two.
+        if !self.other_filters.is_empty()
+            && let Some(leftovers) = &mut self.leftovers
+        {
+            leftovers.requested();
+            self.unsubscribe(self.other_filters.clone());
         }
     }
 
     /// Subscribe to the topics of this connection.
-    ///
-    /// A session that the broker kept from an earlier configuration can have other
-    /// subscriptions. If they overlap the current ones, messages arrive twice. The broker
-    /// does not tell which it has, so all those that could be left are removed. It ignores
-    /// the ones it does not know.
-    fn subscribe(&mut self, resumed: bool) {
+    fn subscribe(&mut self) {
         if self.subscriptions.is_empty() {
             return;
         }
@@ -289,15 +303,21 @@ impl MqttHandler {
             };
             SubscribeFilter::new(subscription.filter.clone(), qos)
         });
-        let requests = &mut self.eventloop.pending;
-        requests.push_back(Request::Subscribe(Subscribe::new_many(filters)));
-        // After subscribing, so that no message is missed between the two.
-        if resumed && !self.other_filters.is_empty() {
-            requests.push_back(Request::Unsubscribe(Unsubscribe {
-                pkid: 0,
-                topics: self.other_filters.clone(),
-            }));
-        }
+        let subscribe = Subscribe::new_many(filters);
+        self.eventloop
+            .pending
+            .push_back(Request::Subscribe(subscribe));
+    }
+
+    /// Remove subscriptions that the session can have from an earlier configuration.
+    ///
+    /// If they overlap the current ones, messages arrive twice. The broker does not tell
+    /// which it has, so the likely ones are removed at the start, and others when a message
+    /// hints at them (see [`Leftovers`]). It ignores the ones it does not know.
+    fn unsubscribe(&mut self, topics: Vec<String>) {
+        self.eventloop
+            .pending
+            .push_back(Request::Unsubscribe(Unsubscribe { pkid: 0, topics }));
     }
 
     /// Let rumqttc accept the PUBREL packets of a resumed session.
@@ -414,6 +434,14 @@ impl MqttHandler {
                 }
             }
             Event::Incoming(Packet::SubAck(suback)) => self.check_suback(&suback),
+            Event::Incoming(Packet::UnsubAck(_)) => {
+                debug!("The broker has removed the other subscriptions");
+                // They are removed with the first request.
+                self.other_filters.clear();
+                if let Some(leftovers) = &mut self.leftovers {
+                    leftovers.confirmed();
+                }
+            }
             Event::Incoming(Packet::PubRel(pubrel)) => {
                 if let Some(unconfirmed) = &mut self.unconfirmed {
                     unconfirmed.released(pubrel.pkid);
@@ -499,6 +527,15 @@ impl MqttHandler {
                 publish.topic
             );
             return None;
+        }
+        if !self.disconnected
+            && let Some(leftovers) = &mut self.leftovers
+        {
+            let filters =
+                leftovers.filters_to_remove(&publish, &self.subscriptions, Instant::now());
+            if !filters.is_empty() {
+                self.unsubscribe(filters);
+            }
         }
         if size > MAX_PAYLOAD_SIZE {
             warn!(

@@ -26,6 +26,7 @@ bounded queue from the processing task.
 | `src/config/validation.rs` | All configuration checks (also run by `--test`), cron parsing |
 | `src/tls.rs` | TLS configuration of the MQTT connection |
 | `src/bridge/mqtt.rs` | MQTT connection, reconnection, sessions, unique receive timestamps |
+| `src/bridge/leftovers.rs` | Removing subscriptions that a persistent session has from an earlier configuration |
 | `src/bridge/topics.rs` | Matching topics, and dividing overlapping filters among connections |
 | `src/bridge/payload.rs` | Parsing payloads as JSON, tolerating `NaN` and similar values |
 | `src/bridge/processor.rs` | Messages, type conversion, schedule matching, `CompiledPoint` (building points) |
@@ -39,7 +40,7 @@ bounded queue from the processing task.
 | `bench/telegraf/` | Benchmark against Telegraf: same pipeline, memory, CPU and burst throughput |
 | `examples/quickstart/` | Docker Compose example with Mosquitto and InfluxDB 3 Core, shown in README.md |
 | `Dockerfile`, `.github/workflows/docker.yml` | Docker image packaging the Linux release binaries |
-| `.github/actions/build-linux/`, `.github/scripts/` | Building the Linux binaries for an old glibc and checking them; choosing image tags |
+| `.github/actions/build-linux/`, `.github/scripts/` | Building the Linux binaries for an old glibc; checking the Linux and Windows binaries; choosing image tags |
 
 ## Commands
 
@@ -95,7 +96,9 @@ Each of these is covered by tests and fixed a real bug:
   subscriptions, even if the next connection resumes it.
 - The first subscription in a resumed session also unsubscribes from the other filters of the
   configuration. A subscription from an earlier configuration that overlaps a new one would
-  deliver each message twice.
+  deliver each message twice. `Leftovers` finds the others: a message on an unused topic, or two
+  equal ones in a row, removes all filters that match the topic, except the current ones. It gives
+  up if the connection ends twice before the broker confirms this.
 - rumqttc forgets the packet ids of QoS 2 messages with each connection and takes a repeated PUBREL
   for an error. Without `accept_releases`, a resumed session fails again at each connection.
 - A message that the broker repeats is skipped only if it has DUP set and the same packet id and

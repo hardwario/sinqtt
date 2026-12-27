@@ -336,10 +336,69 @@ async fn test_resumed_session_loses_subscriptions_that_would_overlap() {
         .await;
     client.stop().await;
 
+    // If the connection ends before the answer, the request is made again.
+    let client = Client::start(&listener, Some("gateway"), &filters);
+    let mut broker = Connection::accept(&listener, true).await;
+    broker.accept_subscriptions().await;
+    assert!(matches!(broker.read().await, Packet::Unsubscribe(_)));
+    drop(broker);
+    let mut broker = Connection::accept(&listener, true).await;
+    assert!(
+        matches!(broker.read().await, Packet::Unsubscribe(u) if u.topics == unsubscribe.topics)
+    );
+    client.stop().await;
+
     // A new session has no other subscriptions.
     let client = Client::start(&listener, Some("gateway"), &filters);
     let mut broker = Connection::accept(&listener, false).await;
     broker.accept_subscriptions().await;
     client.stop().await;
+    assert!(matches!(broker.try_read().await, Some(Packet::Disconnect)));
+}
+
+#[tokio::test]
+async fn test_message_hints_at_a_subscription_of_an_earlier_configuration() {
+    let listener = listen().await;
+    let mut client = Client::start(&listener, Some("gateway"), &["a/#"]);
+    let mut broker = Connection::accept(&listener, true).await;
+    broker.accept_subscriptions().await;
+    // The copies for a/# and for an earlier a/t.
+    broker
+        .send([
+            message(QoS::AtLeastOnce, 1, "1"),
+            message(QoS::AtLeastOnce, 2, "1"),
+        ])
+        .await;
+    let unsubscribe = loop {
+        match broker.read().await {
+            Packet::Unsubscribe(unsubscribe) => break unsubscribe,
+            packet => assert!(matches!(packet, Packet::PubAck(_)), "{packet:?}"),
+        }
+    };
+    assert!(unsubscribe.topics.contains(&"a/t".to_string()));
+    assert!(!unsubscribe.topics.contains(&"a/#".to_string()));
+    broker
+        .send([
+            Packet::UnsubAck(UnsubAck::new(unsubscribe.pkid)),
+            message(QoS::AtLeastOnce, 3, "2"),
+        ])
+        .await;
+    for payload in ["1", "1", "2"] {
+        assert_eq!(client.next().await, payload);
+    }
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn test_equal_messages_in_a_new_session_are_no_hint() {
+    let listener = listen().await;
+    let client = Client::start(&listener, Some("gateway"), &["a/#"]);
+    let mut broker = Connection::accept(&listener, false).await;
+    broker.accept_subscriptions().await;
+    broker
+        .send([1, 2, 3].map(|id| message(QoS::AtLeastOnce, id, "1")))
+        .await;
+    broker.wait_for_ack(3).await;
+    assert_eq!(client.stop().await, ["1", "1", "1"]);
     assert!(matches!(broker.try_read().await, Some(Packet::Disconnect)));
 }

@@ -312,7 +312,7 @@ async fn test_added_topic_that_overlaps_an_earlier_one_stores_points_once() {
     bridge.stop().await;
     // The broker still has the subscription to a/+/t.
     let bridge = start(&["a/+/t", "a/#"]);
-    bridge.wait_for_log("MQTT packet: UnsubAck", 1).await;
+    bridge.wait_for_log("The broker has removed", 1).await;
     broker.publish("a/b/t", b"1", false);
     bridge.stop_after_delivery(&broker, "a/end", 1).await;
 
@@ -321,23 +321,37 @@ async fn test_added_topic_that_overlaps_an_earlier_one_stores_points_once() {
 
 #[tokio::test]
 #[ignore = "needs Mosquitto"]
-async fn test_topics_left_from_an_earlier_configuration_are_reported() {
-    let broker = Broker::start().await;
-    let influxdb = influxdb().await;
-    let start =
-        |topics: &[&str]| Bridge::start(broker.port, &influxdb, "  client_id: gateway", topics);
+async fn test_subscriptions_of_an_earlier_configuration_are_removed() {
+    // The first messages give the old subscription away, because no point uses their topic
+    // or because they are equal. Not every version of Mosquitto delivers a message twice.
+    for (earlier, current, first, expected) in [
+        ("a/#", "a/t", "a/x", vec!["m0 v=3i"]),
+        ("a/t", "a/#", "a/t", vec!["m0 v=2i", "m0 v=3i"]),
+    ] {
+        let broker = Broker::start().await;
+        let influxdb = influxdb().await;
+        let start =
+            |topics: &[&str]| Bridge::start(broker.port, &influxdb, "  client_id: gateway", topics);
 
-    let bridge = start(&["a/#"]);
-    bridge.wait_until_subscribed(1).await;
-    bridge.stop().await;
-    let bridge = start(&["b"]);
-    bridge.wait_until_subscribed(1).await;
-    broker.publish("a/t", b"1", false);
-    broker.publish("a/t", b"2", false);
-    let log = bridge.stop_after_delivery(&broker, "b", 1).await;
+        let bridge = start(&[earlier]);
+        bridge.wait_until_subscribed(1).await;
+        bridge.stop().await;
+        let bridge = start(&[current, "b"]);
+        bridge.wait_until_subscribed(1).await;
+        broker.publish(first, b"1", false);
+        broker.publish(first, b"1", false);
+        bridge.wait_for_log("The broker has removed", 1).await;
+        broker.publish("a/x", b"2", false);
+        broker.publish("a/t", b"3", false);
+        let log = bridge.stop_after_delivery(&broker, "b", 1).await;
 
-    let warning = "Ignoring messages on topic a/t, which no point uses";
-    assert_eq!(log.matches(warning).count(), 1, "{log}");
+        let mut stored = written(&influxdb);
+        stored.retain(|line| line != "m0 v=1i");
+        assert_eq!(stored, expected, "{log}");
+        let unused = "Ignoring messages on topic a/x, which no point uses";
+        assert_eq!(log.contains(unused), first == "a/x", "{log}");
+        assert!(!log.contains("connection error"), "{log}");
+    }
 }
 
 #[tokio::test]

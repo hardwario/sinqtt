@@ -20,8 +20,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `influxdb.numbers: float` stores all JSON numbers in fields without a `type` as floats. With
   the default, `auto`, a field that gets `21` first refuses `21.5` later.
-- A warning if the broker sends topics that no point uses, because a session with `client_id`
-  still has subscriptions from an earlier configuration.
 
 ### Changed
 
@@ -36,7 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `client_id` and `qos: 2`, a restart or a broken connection could stop the bridge for good:
   "Received unsolicited ack" was logged at each connection, and no message arrived.
 - With `client_id`, messages were stored twice after adding a topic that overlaps an earlier one,
-  for example `node/#` to `node/+/temperature`.
+  for example `node/#` to `node/+/temperature`. sinqtt now removes the earlier subscription.
+- With `client_id`, the broker kept sending topics that were removed from the configuration, and
+  messages for both an earlier and a changed topic were stored twice. sinqtt now removes such a
+  subscription at the first message that shows it.
 - With `client_id`, messages could be stored twice after a broken connection, and after a restart
   of sinqtt or the broker under load.
 - With `client_id`, the bridge could stay connected without subscriptions if the broker lost the
