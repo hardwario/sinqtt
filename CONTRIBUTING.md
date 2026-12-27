@@ -17,6 +17,8 @@ Open an [issue](https://github.com/hardwario/sinqtt/issues) with:
 - an example message (topic and payload) and the point you expected;
 - the log, ideally with `--debug`, which shows every message received and every line written.
 
+Report a vulnerability privately, as described in [SECURITY.md](SECURITY.md).
+
 ## Changing the code
 
 1. Fork the repository and create a branch from `main`.
