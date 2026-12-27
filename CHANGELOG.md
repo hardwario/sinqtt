@@ -73,6 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A path in `influxdb.host` sent the writes to the wrong port.
 - A measurement starting with `#` was lost without an error, because InfluxDB takes the line for a
   comment. sinqtt now logs a warning.
+- Errors at the start name their cause. For example, `HTTP error: builder error` on a system
+  without the `ca-certificates` package now says that there are no CA certificates.
 - A schedule that matches rarely took milliseconds to check for each message.
 
 ## [1.3.0] - 2026-12-26

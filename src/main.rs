@@ -7,7 +7,7 @@ use sinqtt::bridge::{
     SubscriptionPlan, WriteBuffer, forward_queue,
 };
 use sinqtt::cli::Args;
-use sinqtt::error::SinqttError;
+use sinqtt::error::{SinqttError, error_chain};
 use sinqtt::{Config, load_config};
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -40,7 +40,7 @@ async fn main() -> ExitCode {
     let config = match load_config(&args.config) {
         Ok(config) => config,
         Err(e) => {
-            eprintln!("Error: {}", SinqttError::from(e));
+            eprintln!("Error: {}", error_chain(&SinqttError::from(e)));
             return ExitCode::FAILURE;
         }
     };
@@ -75,11 +75,11 @@ async fn main() -> ExitCode {
             Ok(()) => return ExitCode::SUCCESS,
             Err(_) if cancel.is_cancelled() => return ExitCode::SUCCESS,
             Err(e) if !args.daemon => {
-                eprintln!("Error: {e}");
+                eprintln!("Error: {}", error_chain(&e));
                 return ExitCode::FAILURE;
             }
             Err(e) => {
-                error!("Error: {e}");
+                error!("Error: {}", error_chain(&e));
                 info!("Retrying in {} seconds...", DAEMON_RETRY_DELAY.as_secs());
                 tokio::select! {
                     () = tokio::time::sleep(DAEMON_RETRY_DELAY) => {}

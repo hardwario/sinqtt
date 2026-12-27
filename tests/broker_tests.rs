@@ -73,7 +73,8 @@ impl Broker {
     fn publish(&self, topic: &str, payload: &[u8], retain: bool) {
         let mut command = Command::new("mosquitto_pub");
         command
-            .args(["-h", "127.0.0.1", "-q", "1", "-s", "-t", topic])
+            .args(["-h", "127.0.0.1", "-q", "1", "-t", topic])
+            .arg(if payload.is_empty() { "-n" } else { "-s" })
             .args(["-p", &self.port.to_string()])
             .stdin(Stdio::piped());
         if retain {
@@ -160,6 +161,21 @@ impl Bridge {
         }
     }
 
+    /// Stop once everything published so far has arrived. The log is returned.
+    ///
+    /// An empty message, which gives no point, is sent as the last one to `topic`, and
+    /// arrives on a number of connections. The broker may hold messages back for some
+    /// milliseconds: Mosquitto does not set `TCP_NODELAY` by default.
+    async fn stop_after_delivery(self, broker: &Broker, topic: &str, connections: usize) -> String {
+        broker.publish(topic, b"", false);
+        self.wait_for_log(
+            &format!("Received message on topic: {topic} (0 bytes)"),
+            connections,
+        )
+        .await;
+        self.stop().await
+    }
+
     async fn wait_until_subscribed(&self, connections: usize) {
         self.wait_for_log("Subscription acknowledged", connections)
             .await;
@@ -220,7 +236,7 @@ async fn test_overlapping_filters_store_each_point_once() {
     broker.publish("a/b/t", b"1", false);
     broker.publish("a/x/t", b"2", false);
     broker.publish("c/x", b"3", false);
-    bridge.stop().await;
+    bridge.stop_after_delivery(&broker, "a/x/end", 2).await;
 
     assert_eq!(
         written(&influxdb),
@@ -243,7 +259,7 @@ async fn test_large_retained_message_does_not_stop_the_bridge() {
         .await;
 
     broker.publish("a/t", b"1", false);
-    let log = bridge.stop().await;
+    let log = bridge.stop_after_delivery(&broker, "a/end", 1).await;
 
     assert_eq!(written(&influxdb), ["m0 v=1i"]);
     assert!(!log.contains("connection error"), "{log}");
@@ -265,7 +281,8 @@ async fn test_client_id_keeps_messages_sent_during_a_restart() {
     let bridge = start();
     bridge.wait_until_subscribed(2).await;
     broker.publish("a/t", b"2", false);
-    bridge.stop().await;
+    // The same topic, because it has to arrive on both connections.
+    bridge.stop_after_delivery(&broker, "a/t", 2).await;
 
     assert_eq!(
         written(&influxdb),
@@ -286,7 +303,7 @@ async fn test_retained_messages_can_be_skipped() {
         let bridge = Bridge::start(broker.port, &influxdb, option, &["a/#"]);
         bridge.wait_until_subscribed(1).await;
         broker.publish("a/t", b"2", false);
-        bridge.stop().await;
+        bridge.stop_after_delivery(&broker, "a/end", 1).await;
         assert_eq!(written(&influxdb), expected, "{option}");
     }
 }
@@ -305,6 +322,8 @@ async fn test_shared_subscription_divides_messages() {
     for i in 10..30 {
         broker.publish("a/t", i.to_string().as_bytes(), false);
     }
+    // Each message goes to only one of them, so a last message would not reach both.
+    wait_until("all messages are stored", || written(&influxdb).len() >= 20).await;
     for bridge in bridges {
         let log = bridge.stop().await;
         assert!(log.contains("Queued for InfluxDB"), "both have a share");
@@ -326,7 +345,7 @@ async fn test_reconnects_and_subscribes_again() {
     broker.restart().await;
     bridge.wait_until_subscribed(2).await;
     broker.publish("a/t", b"1", false);
-    bridge.stop().await;
+    bridge.stop_after_delivery(&broker, "a/end", 1).await;
 
     assert_eq!(written(&influxdb), ["m0 v=1i"]);
 }
