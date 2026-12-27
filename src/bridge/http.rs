@@ -4,14 +4,15 @@ use super::influxdb::{http_client, shorten};
 use crate::config::{HttpConfig, HttpFormat};
 use crate::error::{SinqttError, error_chain};
 use form_urlencoded::Serializer;
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION};
 use reqwest::redirect::Policy;
-use reqwest::{Client, Method, Url};
+use reqwest::{Client, Method, StatusCode, Url};
 use serde_json::Value;
 use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// HTTP forwarder for sending data to webhooks.
 pub struct HttpForwarder {
@@ -21,6 +22,42 @@ pub struct HttpForwarder {
     format: HttpFormat,
     username: Option<String>,
     password: Option<String>,
+}
+
+/// Follow redirects, unless the values would be lost.
+///
+/// After HTTP 301, 302 and 303, the next request is a GET without a body. That is right if
+/// the destination has taken the values and only shows its answer elsewhere, as Google Apps
+/// Script does. It is wrong if the destination has moved, usually from HTTP to HTTPS.
+fn redirect_policy(action: HttpAction) -> Policy {
+    const MAX_REDIRECTS: usize = 10;
+    let logged = AtomicBool::new(false);
+    Policy::custom(move |attempt| {
+        let previous = attempt.previous();
+        if previous.len() > MAX_REDIRECTS {
+            return attempt.stop();
+        }
+        let status = attempt.status();
+        let to = attempt.url();
+        if action.loses_body(status)
+            // Later redirects are those of the answer.
+            && let [destination] = previous
+        {
+            let path = |url: &Url| url.path().trim_end_matches('/').to_string();
+            let moved = status == StatusCode::MOVED_PERMANENTLY
+                || (path(destination) == path(to) && destination.query() == to.query());
+            if moved {
+                return attempt.stop();
+            }
+            if !logged.swap(true, Ordering::Relaxed) {
+                info!(
+                    "The HTTP destination answers with {status} and refers to {}. This is fine if it has taken the values, but not if it is a login page",
+                    to.origin().ascii_serialization()
+                );
+            }
+        }
+        attempt.follow()
+    })
 }
 
 /// Supported HTTP actions.
@@ -69,6 +106,15 @@ impl HttpAction {
             Self::Head => Method::HEAD,
         }
     }
+
+    /// Whether the request after a redirect with this status has no body.
+    fn loses_body(self, status: StatusCode) -> bool {
+        match status {
+            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => self == Self::Post,
+            StatusCode::SEE_OTHER => true,
+            _ => false,
+        }
+    }
 }
 
 impl std::str::FromStr for HttpAction {
@@ -96,7 +142,7 @@ impl HttpForwarder {
         })?;
 
         Ok(Self {
-            client: http_client(Policy::default())?,
+            client: http_client(redirect_policy(action))?,
             destination: config.destination_url()?,
             action,
             format: config.format,
@@ -155,6 +201,21 @@ impl HttpForwarder {
         if status.is_success() {
             debug!("{target} successful: {status}");
             return Ok(());
+        }
+        if status.is_redirection() {
+            // Only the origin, as for the destination.
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|location| location.to_str().ok())
+                .and_then(|location| response.url().join(location).ok())
+                .map_or_else(
+                    || "nowhere".to_string(),
+                    |url| url.origin().ascii_serialization(),
+                );
+            return Err(SinqttError::HttpForward(format!(
+                "{target} failed: {status}. The destination has moved to {location}: correct http.destination"
+            )));
         }
         let answer = response.text().await.unwrap_or_default();
         Err(SinqttError::HttpForward(format!(

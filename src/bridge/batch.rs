@@ -33,6 +33,9 @@ const RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 /// How often to log an error that has not changed.
 const REPEAT_LOG_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How long to try again at shutdown while `InfluxDB` is unavailable, for example because
+/// it restarts too. Docker kills a container 10 seconds after asking it to stop.
+const SHUTDOWN_RETRY: Duration = Duration::from_secs(8);
 /// Most rejected halves of one batch to split again in the search for the wrong lines.
 const MAX_SPLITS: usize = 100;
 
@@ -238,6 +241,7 @@ impl WriteBuffer {
 pub struct BatchWriter {
     writer: Arc<InfluxDBWriter>,
     buffer: Arc<WriteBuffer>,
+    shutdown_retry: Duration,
 }
 
 impl BatchWriter {
@@ -247,14 +251,23 @@ impl BatchWriter {
         Self {
             writer: Arc::new(writer),
             buffer,
+            shutdown_retry: SHUTDOWN_RETRY,
         }
+    }
+
+    /// Set how long to try again at shutdown while `InfluxDB` is unavailable.
+    #[must_use]
+    pub const fn shutdown_retry(mut self, time: Duration) -> Self {
+        self.shutdown_retry = time;
+        self
     }
 
     /// Write batches until the buffer is closed and empty.
     ///
     /// Lines that could not be written stay in the buffer and are sent again with a
-    /// back-off until `shutdown` is cancelled. After that, the first failure of a bucket
-    /// gives up its lines, unless a smaller request could still succeed.
+    /// back-off until `shutdown` is cancelled. After that, a bucket has a few seconds, and
+    /// its lines are given up at once if `InfluxDB` refuses them, for example because of a
+    /// wrong token.
     pub async fn run(self, shutdown: CancellationToken) {
         // Dropping this, when the caller gives up waiting, stops the tasks.
         let mut tasks = JoinSet::new();
@@ -269,6 +282,8 @@ impl BatchWriter {
                         writer: Arc::clone(&self.writer),
                         buffer: Arc::clone(&self.buffer),
                         shutdown: shutdown.clone(),
+                        shutdown_retry: self.shutdown_retry,
+                        give_up_at: None,
                         max_lines: MAX_BATCH_LINES,
                         max_bytes: MAX_BATCH_BYTES,
                         delay: RETRY_INITIAL_DELAY,
@@ -305,6 +320,9 @@ struct BucketWriter {
     writer: Arc<InfluxDBWriter>,
     buffer: Arc<WriteBuffer>,
     shutdown: CancellationToken,
+    shutdown_retry: Duration,
+    /// Set at the first failure during shutdown.
+    give_up_at: Option<Instant>,
     /// Most lines to send in the next request. Halved when a request fails that could
     /// have been too large to finish in time, and raised again when writes are quick.
     max_lines: usize,
@@ -410,14 +428,14 @@ impl BucketWriter {
                     if try_smaller {
                         self.max_lines = (failed / 2).max(1);
                     }
-                    let give_up = !try_smaller || failed == 1;
-                    self.back_off(message, false, give_up).await;
+                    self.back_off(message, false, try_smaller && failed > 1)
+                        .await;
                     break;
                 }
                 WriteError::Refused(message) => {
                     chunks.push(chunk);
                     self.put_back(chunks, false);
-                    self.back_off(message, true, true).await;
+                    self.back_off(message, true, false).await;
                     break;
                 }
             }
@@ -463,17 +481,30 @@ impl BucketWriter {
 
     /// Log why the last request did not succeed, and wait before the next attempt.
     ///
-    /// During shutdown there is no time to wait. The lines of the bucket are given up if
-    /// `give_up` says that another attempt would not help.
-    async fn back_off(&mut self, message: String, refused: bool, give_up: bool) {
+    /// During shutdown, the next attempt comes soon, or at once if it is `smaller`. The
+    /// lines of the bucket are given up if they are `refused` or the time is over.
+    async fn back_off(&mut self, message: String, refused: bool, smaller: bool) {
         if self.shutdown.is_cancelled() {
-            if give_up {
+            let now = Instant::now();
+            let first = self.give_up_at.is_none();
+            let give_up_at = *self.give_up_at.get_or_insert(now + self.shutdown_retry);
+            if refused || now + RETRY_INITIAL_DELAY > give_up_at {
                 let (lost, _) = self.buffer.take(&self.bucket, usize::MAX, usize::MAX);
                 error!(
                     "Lost {} points of bucket '{}' at shutdown: {message}",
                     lost.len(),
                     self.bucket
                 );
+                return;
+            }
+            if first {
+                warn!(
+                    "InfluxDB unavailable at shutdown: {message}; trying again for up to {} s",
+                    self.shutdown_retry.as_secs()
+                );
+            }
+            if !smaller {
+                tokio::time::sleep(RETRY_INITIAL_DELAY).await;
             }
             return;
         }
