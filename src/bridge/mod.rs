@@ -3,6 +3,7 @@
 mod batch;
 mod http;
 mod influxdb;
+mod leftovers;
 mod mqtt;
 mod payload;
 mod processor;

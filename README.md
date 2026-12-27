@@ -265,7 +265,7 @@ mqtt:
 
 - Each instance needs its own `client_id`. A broker disconnects a client when another one connects with the same ID.
 - The broker decides how many messages it keeps and for how long. In Mosquitto, see `max_queued_messages` (default 1000), `persistence` and `persistent_client_expiration`.
-- The broker also keeps the subscriptions. You can add topics at any time. After you remove or change topics, use a new `client_id`, or remove the old session in the broker. Otherwise, it keeps sending the old topics. sinqtt ignores them, with a warning, but messages that match both an old and a new topic can be stored twice.
+- The broker also keeps the subscriptions, but does not list them. When you add topics, sinqtt removes the old subscriptions that they overlap. When you remove or change topics, sinqtt removes the old subscriptions as soon as a message shows that they exist: it is on a topic that no point uses, or arrives twice. Until then, messages that match both an old and a new topic are stored twice. To avoid this, use a new `client_id`; messages waiting for the old one are then lost.
 - After a broken connection, the broker sends messages again if it did not get their acknowledgement. sinqtt recognizes them, unless it was started again in the meantime, for example after a crash. Such messages can be stored twice, unless their time comes from the [payload](#time-of-the-points).
 
 **Retained messages.** The broker sends the retained message of each topic whenever sinqtt subscribes, which is after every start and, without `client_id`, after every reconnection. sinqtt writes it as a new point with the current time. If your devices publish retained values, set `skip_retained: true` to store only new messages, or write `$.retain` into a field or tag to tell them apart.
@@ -612,7 +612,7 @@ Create the user with `sudo useradd --system --no-create-home sinqtt`, make the c
 ## Troubleshooting
 
 - **Values are rejected with "invalid column type" or "field type conflict"**: the field was first written with another type. See [field types](#field-types). If the field is an integer in InfluxDB and your values have decimals, write to a new measurement or field with `type: float`.
-- **Messages are stored twice after a change of topics**: the broker still has the old subscriptions. Use a new `client_id`. See [restarts](#mqtt).
+- **Messages are stored twice after a change of topics**: the broker still has the old subscriptions. sinqtt 1.5.0 and newer remove them when they notice this. If it does not stop, use a new `client_id`. See [restarts](#mqtt).
 - **"The destination has moved"**: set `http.destination` to the address it redirects to, usually with `https://`.
 - **`version 'GLIBC_2.38' not found`**: the Linux binaries of versions 1.1.0 to 1.3.0 start only on recent distributions. Use 1.4.0 or newer, which needs glibc 2.28.
 - **The same value is stored again after each restart**: it is a retained message. See [retained messages](#mqtt).

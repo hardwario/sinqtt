@@ -9,7 +9,6 @@ use sinqtt::bridge::{
 use sinqtt::cli::Args;
 use sinqtt::error::{SinqttError, error_chain};
 use sinqtt::{Config, load_config};
-use std::cell::Cell;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -256,9 +255,6 @@ struct Pipeline {
     /// The configured points, with their specs parsed once here rather than
     /// for every message, and the connection that receives their messages.
     points: Vec<(usize, CompiledPoint)>,
-    /// Set until a message shows that a kept session has subscriptions which are not in
-    /// the configuration.
-    trusts_session: Cell<bool>,
 }
 
 impl Pipeline {
@@ -284,8 +280,6 @@ impl Pipeline {
                     Some((connection, compiled))
                 })
                 .collect(),
-            // Without a client id, every session is new.
-            trusts_session: Cell::new(config.mqtt.client_id.is_some()),
         }
     }
 
@@ -294,7 +288,7 @@ impl Pipeline {
     fn process_message(&self, msg: &MqttMessage) {
         debug!("Processing message on topic: {}", msg.topic);
 
-        let subscribed: Vec<&CompiledPoint> = self
+        let matching: Vec<&CompiledPoint> = self
             .points
             .iter()
             // If filters overlap, the other connection has its own copy of the message.
@@ -304,15 +298,6 @@ impl Pipeline {
                 self.processor
                     .topic_matches(&point.config().topic, &msg.topic)
             })
-            .collect();
-        if subscribed.is_empty() && self.trusts_session.replace(false) {
-            warn!(
-                "Ignoring messages on topic {}, which no point uses. The broker still has subscriptions from an earlier configuration, and could deliver messages twice because of them. Use a new client_id, or remove the session in the broker",
-                msg.topic
-            );
-        }
-        let matching: Vec<&CompiledPoint> = subscribed
-            .into_iter()
             .filter(|point| {
                 let matches = point.schedule_matches();
                 if !matches {
