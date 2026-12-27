@@ -266,8 +266,30 @@ async fn test_batch_writer_retries_when_unavailable() {
 }
 
 #[tokio::test]
-async fn test_batch_writer_does_not_retry_after_shutdown() {
-    let server = MockServer::start(|_| (503, String::new())).await;
+async fn test_refused_points_are_given_up_at_shutdown() {
+    let server = MockServer::start(|_| (401, String::new())).await;
+    let buffer = write_buffer();
+    buffer.push("a", "m v=1".to_string());
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+
+    // Another attempt a few seconds later would not help.
+    run_writer(&server, buffer, shutdown).await;
+
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn test_unavailable_server_is_tried_again_at_shutdown() {
+    let attempts = AtomicUsize::new(0);
+    let server = MockServer::start(move |_| {
+        if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+            (503, "starting".to_string())
+        } else {
+            (204, String::new())
+        }
+    })
+    .await;
     let buffer = write_buffer();
     buffer.push("a", "m v=1".to_string());
     let shutdown = CancellationToken::new();
@@ -275,7 +297,9 @@ async fn test_batch_writer_does_not_retry_after_shutdown() {
 
     run_writer(&server, buffer, shutdown).await;
 
-    assert_eq!(server.requests().len(), 1);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].body, "m v=1");
 }
 
 #[tokio::test]
@@ -621,7 +645,7 @@ async fn test_failing_bucket_does_not_hold_up_others() {
     assert_eq!(stored_lines(&server, healthy), expected);
     assert_eq!(buffer.len(), 1, "the broken bucket keeps its point");
 
-    // At shutdown, the broken bucket gets one more attempt.
+    // At shutdown, the broken bucket gets a few more attempts.
     shutdown.cancel();
     buffer.close();
     tokio::time::timeout(Duration::from_secs(20), writing)
@@ -692,7 +716,7 @@ async fn test_line_that_always_fails_does_not_hold_up_its_bucket() {
 }
 
 #[tokio::test]
-async fn test_unreachable_server_at_shutdown_is_given_up_at_once() {
+async fn test_unreachable_server_at_shutdown_is_given_up() {
     let port = {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         listener.local_addr().expect("local address").port()
@@ -706,13 +730,16 @@ async fn test_unreachable_server_at_shutdown_is_given_up_at_once() {
     shutdown.cancel();
     let writer = InfluxDBWriter::new(&config_for_port(port, false)).expect("writer");
 
+    let started = std::time::Instant::now();
+    let writer = BatchWriter::new(writer, Arc::clone(&buffer));
     tokio::time::timeout(
-        Duration::from_secs(5),
-        BatchWriter::new(writer, Arc::clone(&buffer)).run(shutdown),
+        Duration::from_secs(20),
+        writer.shutdown_retry(Duration::from_secs(2)).run(shutdown),
     )
     .await
     .expect("the writer stops");
     assert!(buffer.is_empty());
+    assert!(started.elapsed() >= Duration::from_secs(1));
 }
 
 fn http_config(port: u16, format: HttpFormat) -> HttpConfig {
@@ -763,6 +790,71 @@ async fn test_http_forwarder_sends_queue_in_order_and_continues_after_errors() {
         assert_eq!(bodies, expected);
         assert_eq!(requests[0].header("content-type"), Some(content_type));
         assert_eq!(requests[0].target, "/hook/SECRET?key=SECRET");
+    }
+}
+
+/// Forward a value to a destination that answers the first request with a redirect.
+/// Returns the result and the requests after the first.
+async fn forward_with_redirect(
+    action: &str,
+    status: u16,
+    location: &'static str,
+) -> (Result<(), String>, Vec<Request>) {
+    let server = MockServer::start(move |request| {
+        if request.target == "/hook/SECRET?key=SECRET" {
+            (status, location.to_string())
+        } else {
+            (200, String::new())
+        }
+    })
+    .await;
+    let mut config = http_config(server.port, HttpFormat::Json);
+    config.action = action.to_string();
+    let forwarder = HttpForwarder::new(&config).expect("forwarder");
+    let result = forwarder
+        .forward("{}".to_string())
+        .await
+        .map_err(|e| sinqtt::error::error_chain(&e));
+    (result, server.requests().split_off(1))
+}
+
+#[tokio::test]
+async fn test_redirect_that_loses_the_values_is_an_error() {
+    // The destination has moved: permanently, or to the same path on another server.
+    for (action, status, location) in [
+        ("post", 301, "/other"),
+        ("post", 302, "https://example.com/hook/SECRET?key=SECRET"),
+        ("post", 303, "https://example.com/hook/SECRET/?key=SECRET"),
+        ("put", 303, "https://example.com/hook/SECRET?key=SECRET"),
+    ] {
+        let (result, requests) = forward_with_redirect(action, status, location).await;
+        let error = result.expect_err("the values were not sent");
+        assert!(
+            error.contains("The destination has moved to http"),
+            "{error}"
+        );
+        assert!(!error.contains("SECRET"), "{error}");
+        assert!(requests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_other_redirects_are_followed() {
+    for (action, status, repeated) in [
+        ("post", 307, true),
+        ("post", 308, true),
+        ("put", 301, true),
+        ("get", 301, true),
+        // Google Apps Script takes the values and shows its answer at another address.
+        ("post", 302, false),
+        ("post", 303, false),
+    ] {
+        let (result, requests) = forward_with_redirect(action, status, "/answer").await;
+        assert_eq!(result, Ok(()), "{action} {status}");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].target, "/answer");
+        let expected = if repeated { "{}" } else { "" };
+        assert_eq!(requests[0].body, expected, "{action} {status}");
     }
 }
 
