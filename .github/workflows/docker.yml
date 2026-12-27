@@ -30,6 +30,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # To verify the binaries.
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -61,6 +63,15 @@ jobs:
             --pattern 'sinqtt-linux-*'
           cd dist
           sha256sum -c ./*.sha256
+          rm ./*.sha256
+          # The checksums come from the same place as the binaries, so they do not show if
+          # somebody has replaced both. The attestation does: only the release workflow, run
+          # for this tag, can make it.
+          for BINARY in sinqtt-linux-*; do
+            gh attestation verify "$BINARY" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "refs/tags/$TAG"
+          done
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 

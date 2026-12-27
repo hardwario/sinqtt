@@ -117,6 +117,11 @@ jobs:
           rustup target add ${{ matrix.target }}
           cargo build --locked --release --target ${{ matrix.target }}
 
+      - name: Check the Windows program
+        if: runner.os == 'Windows'
+        shell: bash
+        run: .github/scripts/check-windows-binary.sh target/${{ matrix.target }}/release/sinqtt.exe
+
       - name: Prepare artifact
         shell: bash
         run: |
@@ -227,6 +232,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      attestations: read
     uses: ./.github/workflows/docker.yml
     with:
       tag: ${{ github.ref_name }}

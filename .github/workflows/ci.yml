@@ -70,6 +70,11 @@ jobs:
       - name: Run tests
         run: cargo test --locked --all-features
 
+      - name: Check the Windows program
+        if: runner.os == 'Windows'
+        shell: bash
+        run: .github/scripts/check-windows-binary.sh target/debug/sinqtt.exe
+
       - name: Install Mosquitto
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes mosquitto mosquitto-clients
