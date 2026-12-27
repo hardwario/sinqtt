@@ -109,7 +109,6 @@ struct Bridge {
 impl Bridge {
     /// Start sinqtt with a point for each topic filter, whose measurement is `m0`, `m1`...
     fn start(broker_port: u16, influxdb: &MockServer, mqtt: &str, topics: &[&str]) -> Self {
-        let dir = TempDir::new().expect("directory");
         let points: String = topics
             .iter()
             .enumerate()
@@ -117,6 +116,16 @@ impl Bridge {
                 format!("  - {{measurement: m{i}, topic: {topic}, fields: {{v: $.payload}}}}\n")
             })
             .collect();
+        Self::start_with_points(broker_port, influxdb, mqtt, &points)
+    }
+
+    fn start_with_points(
+        broker_port: u16,
+        influxdb: &MockServer,
+        mqtt: &str,
+        points: &str,
+    ) -> Self {
+        let dir = TempDir::new().expect("directory");
         let config = dir.path().join("config.yml");
         std::fs::write(
             &config,
@@ -288,6 +297,97 @@ async fn test_client_id_keeps_messages_sent_during_a_restart() {
         written(&influxdb),
         ["m0 v=1i", "m0 v=2i", "m1 v=1i", "m1 v=2i"]
     );
+}
+
+#[tokio::test]
+#[ignore = "needs Mosquitto"]
+async fn test_added_topic_that_overlaps_an_earlier_one_stores_points_once() {
+    let broker = Broker::start().await;
+    let influxdb = influxdb().await;
+    let start =
+        |topics: &[&str]| Bridge::start(broker.port, &influxdb, "  client_id: gateway", topics);
+
+    let bridge = start(&["a/+/t"]);
+    bridge.wait_until_subscribed(1).await;
+    bridge.stop().await;
+    // The broker still has the subscription to a/+/t.
+    let bridge = start(&["a/+/t", "a/#"]);
+    bridge.wait_for_log("MQTT packet: UnsubAck", 1).await;
+    broker.publish("a/b/t", b"1", false);
+    bridge.stop_after_delivery(&broker, "a/end", 1).await;
+
+    assert_eq!(written(&influxdb), ["m0 v=1i", "m1 v=1i"]);
+}
+
+#[tokio::test]
+#[ignore = "needs Mosquitto"]
+async fn test_topics_left_from_an_earlier_configuration_are_reported() {
+    let broker = Broker::start().await;
+    let influxdb = influxdb().await;
+    let start =
+        |topics: &[&str]| Bridge::start(broker.port, &influxdb, "  client_id: gateway", topics);
+
+    let bridge = start(&["a/#"]);
+    bridge.wait_until_subscribed(1).await;
+    bridge.stop().await;
+    let bridge = start(&["b"]);
+    bridge.wait_until_subscribed(1).await;
+    broker.publish("a/t", b"1", false);
+    broker.publish("a/t", b"2", false);
+    let log = bridge.stop_after_delivery(&broker, "b", 1).await;
+
+    let warning = "Ignoring messages on topic a/t, which no point uses";
+    assert_eq!(log.matches(warning).count(), 1, "{log}");
+}
+
+#[tokio::test]
+#[ignore = "needs Mosquitto"]
+async fn test_qos_2_continues_after_restarts_under_load() {
+    let broker = Broker::start().await;
+    let influxdb = influxdb().await;
+    let dir = TempDir::new().expect("directory");
+    let values = dir.path().join("values");
+    let numbers: Vec<String> = (10_000..14_000).map(|i| i.to_string()).collect();
+    std::fs::write(&values, numbers.join("\n")).expect("values");
+    let start = || {
+        Bridge::start_with_points(
+            broker.port,
+            &influxdb,
+            "  client_id: gateway",
+            "  - {measurement: m0, topic: a/t, qos: 2, fields: {v: $.payload}}\n",
+        )
+    };
+
+    let mut bridge = start();
+    bridge.wait_until_subscribed(1).await;
+    let mut publisher = Command::new("mosquitto_pub")
+        .args(["-h", "127.0.0.1", "-q", "2", "-t", "a/t", "-l"])
+        .args(["-p", &broker.port.to_string()])
+        .stdin(File::open(&values).expect("values"))
+        .spawn()
+        .expect("mosquitto_pub is installed");
+    let mut logs = String::new();
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        logs += &bridge.stop().await;
+        bridge = start();
+    }
+    assert!(publisher.wait().expect("mosquitto_pub ends").success());
+    // The queue of the broker is limited, so later messages may be missing, but not this one.
+    bridge.wait_until_subscribed(1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    broker.publish("a/t", b"1", false);
+    bridge
+        .wait_for_log("Received message on topic: a/t (1 bytes)", 1)
+        .await;
+    logs += &bridge.stop().await;
+
+    assert!(!logs.contains("connection error"), "{logs}");
+    let stored = written(&influxdb);
+    let mut unique = stored.clone();
+    unique.dedup();
+    assert_eq!(stored, unique, "no message is stored twice");
+    assert!(stored.contains(&"m0 v=1i".to_string()));
 }
 
 #[tokio::test]

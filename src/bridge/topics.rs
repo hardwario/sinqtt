@@ -25,6 +25,8 @@ pub struct Subscription {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubscriptionPlan {
     connections: Vec<Vec<Subscription>>,
+    /// All filters of the points.
+    filters: Vec<String>,
 }
 
 impl SubscriptionPlan {
@@ -38,7 +40,10 @@ impl SubscriptionPlan {
             *highest = (*highest).max(qos);
         }
 
-        let mut plan = Self::default();
+        let mut plan = Self {
+            connections: Vec::new(),
+            filters: unique.keys().map(ToString::to_string).collect(),
+        };
         for (&filter, &own_qos) in &unique {
             if unique
                 .keys()
@@ -71,6 +76,18 @@ impl SubscriptionPlan {
     #[must_use]
     pub fn connections(&self) -> &[Vec<Subscription>] {
         &self.connections
+    }
+
+    /// The filters of the points that a connection does not subscribe to, because another
+    /// filter or another connection takes care of them.
+    #[must_use]
+    pub fn other_filters(&self, connection: usize) -> Vec<String> {
+        let own = self.connections.get(connection);
+        self.filters
+            .iter()
+            .filter(|filter| own.is_none_or(|own| own.iter().all(|s| s.filter != **filter)))
+            .cloned()
+            .collect()
     }
 
     /// Index of the connection that receives the messages of a point with this filter.
@@ -175,6 +192,19 @@ fn overlaps(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_other_filters() {
+        let plan = SubscriptionPlan::new([("a/#", 1), ("a/+/t", 1), ("+/x", 1), ("b", 1)]);
+        assert_eq!(plan.connections().len(), 2);
+        assert_eq!(plan.other_filters(0), ["a/#", "a/+/t"]);
+        assert_eq!(plan.other_filters(1), ["+/x", "a/+/t", "b"]);
+        assert!(
+            SubscriptionPlan::new([("a", 0), ("b", 0)])
+                .other_filters(0)
+                .is_empty()
+        );
+    }
 
     fn plan(filters: &[(&'static str, u8)]) -> Vec<Vec<(String, u8)>> {
         SubscriptionPlan::new(filters.iter().copied())
