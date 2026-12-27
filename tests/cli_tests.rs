@@ -369,3 +369,21 @@ points:
         .assert()
         .success();
 }
+
+#[test]
+fn test_test_mode_reports_names_that_influxdb_3_rejects() {
+    let mut file = NamedTempFile::new().expect("file");
+    file.write_all(
+        b"mqtt: {host: h, port: 1883}\ninfluxdb: {host: h, token: t, org: o, bucket: b}\npoints:\n  - {measurement: m, topic: t, fields: {id: $.payload, time: $.payload}, tags: {id: x}}\n",
+    )
+    .expect("configuration");
+    sinqtt_cmd()
+        .env_remove("RUST_LOG")
+        .arg("-c")
+        .arg(file.path())
+        .arg("--test")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("a tag and a field called 'id'"))
+        .stderr(predicate::str::contains("a field called 'time'"));
+}

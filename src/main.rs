@@ -280,7 +280,9 @@ impl Pipeline {
                 .filter_map(|point| {
                     // The plan was made from the same points, so none is left out.
                     let connection = plan.connection_for(&point.topic)?;
-                    Some((connection, CompiledPoint::new(point.clone())))
+                    let compiled =
+                        CompiledPoint::new(point.clone()).numbers(config.influxdb.numbers);
+                    Some((connection, compiled))
                 })
                 .collect(),
         }

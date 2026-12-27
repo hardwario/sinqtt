@@ -5,7 +5,7 @@ use super::payload::parse_payload;
 use super::spec::{CompiledPath, ValueSpec, as_f64};
 use super::topics::topic_matches;
 use crate::config::{
-    Base64DecodeConfig, FieldSpec, PointConfig, TimestampSource, parse_cron_schedule,
+    Base64DecodeConfig, FieldSpec, NumberType, PointConfig, TimestampSource, parse_cron_schedule,
 };
 use crate::error::SinqttError;
 use base64::Engine;
@@ -260,6 +260,7 @@ pub struct CompiledPoint {
     fields: Vec<CompiledField>,
     httpcontent: Vec<(String, ValueSpec)>,
     schedule: Schedule,
+    numbers: NumberType,
 }
 
 #[derive(Debug, Clone)]
@@ -338,7 +339,15 @@ impl CompiledPoint {
             fields,
             httpcontent,
             schedule,
+            numbers: NumberType::default(),
         }
+    }
+
+    /// Set how JSON numbers are stored in fields without a `type`.
+    #[must_use]
+    pub const fn numbers(mut self, numbers: NumberType) -> Self {
+        self.numbers = numbers;
+        self
     }
 
     /// The point configuration.
@@ -403,6 +412,10 @@ impl CompiledPoint {
         for field in &self.fields {
             match field.extract(msg).as_ref().and_then(FieldValue::from_json) {
                 Some(value) => {
+                    let value = match (self.numbers, field.field_type.as_ref()) {
+                        (NumberType::Float, None) => value.integer_to_float(),
+                        _ => value,
+                    };
                     point.add_field(&field.name, value);
                 }
                 None => debug!(
@@ -599,6 +612,38 @@ mod tests {
         assert!(!processor.topic_matches("+/broker/uptime", "$SYS/broker/uptime"));
         assert!(processor.topic_matches("$SYS/#", "$SYS/broker/uptime"));
         assert!(processor.topic_matches("$SYS/broker/+", "$SYS/broker/uptime"));
+    }
+
+    #[test]
+    fn test_numbers_can_be_stored_as_floats() {
+        let config: PointConfig = serde_json::from_value(json!({
+            "measurement": "m",
+            "topic": "t",
+            "fields": {
+                "whole": "$.payload.whole",
+                "large": "$.payload.large",
+                "decimal": "$.payload.decimal",
+                "count": {"value": "$.payload.whole", "type": "int"},
+                "on": "$.payload.on",
+                "text": "$.payload.text",
+            },
+        }))
+        .expect("point");
+        let msg = parse(
+            "t",
+            br#"{"whole": -21, "large": 18446744073709551615, "decimal": 0.5, "on": true, "text": "21"}"#,
+        );
+        let line = |point: CompiledPoint| point.build(&msg).expect("point").to_line_protocol();
+        let point = CompiledPoint::new(config);
+        assert_eq!(
+            line(point.clone()),
+            r#"m count=-21i,decimal=0.5,large=18446744073709551615u,on=true,text="21",whole=-21i"#
+        );
+        // Those with a type, and everything that is not a number, stay as they are.
+        assert_eq!(
+            line(point.numbers(NumberType::Float)),
+            r#"m count=-21i,decimal=0.5,large=18446744073709552000.0,on=true,text="21",whole=-21.0"#
+        );
     }
 
     #[test]

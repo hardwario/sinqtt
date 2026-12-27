@@ -7,6 +7,10 @@ use crate::expr::Expression;
 use croner::Cron;
 use croner::parser::{CronParser, Seconds, Year};
 use std::path::Path;
+use tracing::warn;
+
+/// The column in which `InfluxDB` stores the time of a point.
+const TIME: &str = "time";
 
 /// Validate the configuration.
 ///
@@ -159,6 +163,28 @@ fn validate_point(index: usize, point: &PointConfig) -> Result<(), ConfigError> 
         return Err(ConfigError::Validation(format!(
             "Point {index} must have at least one field"
         )));
+    }
+
+    if point.fields.keys().all(|name| name == TIME) {
+        return Err(with_context(ConfigError::Validation(format!(
+            "InfluxDB does not accept a field called '{TIME}'"
+        ))));
+    }
+    if point.tags.contains_key(TIME) {
+        return Err(with_context(ConfigError::Validation(format!(
+            "InfluxDB does not accept a tag called '{TIME}'"
+        ))));
+    }
+    // InfluxDB 2 stores the other fields of these points.
+    if point.fields.contains_key(TIME) {
+        warn!(
+            "{context}: InfluxDB 3 rejects points with a field called '{TIME}', and InfluxDB 2 leaves it out"
+        );
+    }
+    for name in point.fields.keys() {
+        if point.tags.contains_key(name) {
+            warn!("{context}: InfluxDB 3 rejects points with a tag and a field called '{name}'");
+        }
     }
 
     for (name, spec) in &point.fields {

@@ -3,7 +3,7 @@
 // Each test file is a crate of its own and uses only a part of this module.
 #![allow(dead_code)]
 
-use sinqtt::config::InfluxDBConfig;
+use sinqtt::config::{InfluxDBConfig, NumberType};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -82,6 +82,7 @@ pub fn config_for_port(port: u16, enable_gzip: bool) -> InfluxDBConfig {
         org: "org".to_string(),
         bucket: "default".to_string(),
         enable_gzip,
+        numbers: NumberType::Auto,
     }
 }
 
