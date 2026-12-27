@@ -1,13 +1,14 @@
 //! MQTT client handler.
 
-use super::topics::Subscription;
+use super::topics::{Subscription, SubscriptionPlan};
 use crate::config::MqttConfig;
 use crate::error::SinqttError;
 use rumqttc::{
-    AsyncClient, Event, EventLoop, MqttOptions, Outgoing, Packet, Publish, QoS, SubAck,
-    SubscribeFilter, SubscribeReasonCode, Transport,
+    AsyncClient, Event, EventLoop, MqttOptions, Outgoing, Packet, Publish, QoS, Request, SubAck,
+    Subscribe, SubscribeFilter, SubscribeReasonCode, Transport, Unsubscribe,
 };
-use std::hash::{BuildHasher, Hasher};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -35,7 +36,7 @@ const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(30);
 /// A connection that lasted this long was a working one, so the delay starts again from
 /// the minimum. After a shorter one it keeps growing.
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
-/// How long to wait for the DISCONNECT packet to be sent on shutdown.
+/// How long to wait on shutdown until the broker closes the connection.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Gives each received message a distinct, increasing timestamp.
@@ -69,7 +70,7 @@ impl UniqueClock {
     }
 }
 
-/// A [`UniqueClock`] for all connections to the broker, so that messages received on
+/// A `UniqueClock` for all connections to the broker, so that messages received on
 /// different ones get distinct timestamps too.
 #[derive(Debug, Clone, Default)]
 pub struct ReceiveClock(Arc<Mutex<UniqueClock>>);
@@ -84,6 +85,55 @@ impl ReceiveClock {
     }
 }
 
+/// The messages of a persistent session whose acknowledgement may not have reached the
+/// broker.
+///
+/// If a connection breaks before that, the broker sends the message again on the next one,
+/// with the same packet id and marked as a duplicate. The mark alone is not enough: the
+/// broker also sets it for messages that were lost on their way here.
+#[derive(Debug, Default)]
+struct Unconfirmed {
+    /// By packet id: a hash of the message, and how many pings were sent before it came.
+    messages: HashMap<u16, (u64, u64)>,
+    hasher: RandomState,
+    pings: u64,
+}
+
+impl Unconfirmed {
+    /// Remember a message, and tell whether it is another copy of one that came before.
+    fn is_copy(&mut self, publish: &Publish) -> bool {
+        if publish.qos == QoS::AtMostOnce {
+            return false;
+        }
+        let hash = self
+            .hasher
+            .hash_one((&publish.topic, publish.payload.as_ref()));
+        let earlier = self.messages.insert(publish.pkid, (hash, self.pings));
+        publish.dup && earlier.is_some_and(|(earlier, _)| earlier == hash)
+    }
+
+    fn ping_sent(&mut self) {
+        self.pings += 1;
+    }
+
+    /// The broker has read everything sent before the ping, so it will not repeat the
+    /// messages acknowledged by then. It can use their packet ids for other ones.
+    fn ping_answered(&mut self) {
+        let pings = self.pings;
+        self.messages.retain(|_, (_, before)| *before >= pings);
+    }
+
+    /// The broker has the acknowledgement of a message with QoS 2.
+    fn released(&mut self, packet_id: u16) {
+        self.messages.remove(&packet_id);
+    }
+
+    /// The broker has started a new session, so nothing is sent again.
+    fn clear(&mut self) {
+        self.messages.clear();
+    }
+}
+
 /// Message received from MQTT broker.
 #[derive(Debug, Clone)]
 pub struct MqttMessage {
@@ -94,8 +144,7 @@ pub struct MqttMessage {
     pub retain: bool,
     /// When the message was received from the broker.
     pub received_at: jiff::Timestamp,
-    /// Index of the connection it was received on (see
-    /// [`SubscriptionPlan`](super::SubscriptionPlan)).
+    /// Index of the connection it was received on (see [`SubscriptionPlan`]).
     pub connection: usize,
 }
 
@@ -105,8 +154,14 @@ pub struct MqttHandler {
     eventloop: EventLoop,
     connection: usize,
     subscriptions: Vec<Subscription>,
+    /// Topic filters of the configuration that this connection does not subscribe to.
+    other_filters: Vec<String>,
     /// The broker accepted all subscriptions, so it knows them if it resumes the session.
     subscribed: bool,
+    /// Set if the broker keeps the session, and so repeats unacknowledged messages.
+    unconfirmed: Option<Unconfirmed>,
+    /// Acknowledgements do not reach the broker any more.
+    disconnected: bool,
     skip_retained: bool,
     clock: ReceiveClock,
     tls: bool,
@@ -115,16 +170,16 @@ pub struct MqttHandler {
 impl MqttHandler {
     /// Create the handler of one connection to the broker.
     ///
-    /// `connection` is its index in the [`SubscriptionPlan`](super::SubscriptionPlan). TLS
-    /// is enabled when `cafile` or a client certificate is set.
+    /// `connection` is its index in the [`SubscriptionPlan`]. TLS is enabled when `cafile`
+    /// or a client certificate is set.
     ///
     /// # Errors
     ///
     /// Returns an error if the TLS certificates or key cannot be loaded.
     pub fn new(
         config: &MqttConfig,
+        plan: &SubscriptionPlan,
         connection: usize,
-        subscriptions: Vec<Subscription>,
         clock: ReceiveClock,
     ) -> Result<Self, SinqttError> {
         let client_id = match &config.client_id {
@@ -160,8 +215,15 @@ impl MqttHandler {
             client,
             eventloop,
             connection,
-            subscriptions,
+            subscriptions: plan
+                .connections()
+                .get(connection)
+                .cloned()
+                .unwrap_or_default(),
+            other_filters: plan.other_filters(connection),
             subscribed: false,
+            unconfirmed: config.client_id.is_some().then(Unconfirmed::default),
+            disconnected: false,
             skip_retained: config.skip_retained,
             clock,
             tls: uses_tls,
@@ -185,13 +247,36 @@ impl MqttHandler {
         self.tls
     }
 
-    /// Subscribe to all configured topics with a single SUBSCRIBE packet.
+    /// Prepare the new connection. `resumed` tells whether the broker kept the session.
+    fn connected(&mut self, resumed: bool) {
+        // Only requests to subscribe can be left from the last connection. They are made
+        // again here if they are needed.
+        self.eventloop.pending.clear();
+        if resumed {
+            self.accept_releases();
+        } else {
+            self.subscribed = false;
+            if let Some(unconfirmed) = &mut self.unconfirmed {
+                unconfirmed.clear();
+            }
+        }
+        if self.subscribed {
+            // Subscribing again would only make the broker send all retained messages again.
+            debug!("The broker resumed the session with its subscriptions");
+        } else {
+            self.subscribe(resumed);
+        }
+    }
+
+    /// Subscribe to the topics of this connection.
     ///
-    /// A single request keeps this from blocking on the client's request
-    /// channel, which is only drained while the event loop is polled.
-    fn subscribe_topics(&self) -> Result<(), SinqttError> {
+    /// A session that the broker kept from an earlier configuration can have other
+    /// subscriptions. If they overlap the current ones, messages arrive twice. The broker
+    /// does not tell which it has, so all those that could be left are removed. It ignores
+    /// the ones it does not know.
+    fn subscribe(&mut self, resumed: bool) {
         if self.subscriptions.is_empty() {
-            return Ok(());
+            return;
         }
         for Subscription { filter, qos } in &self.subscriptions {
             info!("Subscribing to topic: {filter} (QoS {qos})");
@@ -204,8 +289,33 @@ impl MqttHandler {
             };
             SubscribeFilter::new(subscription.filter.clone(), qos)
         });
-        self.client.try_subscribe_many(filters)?;
-        Ok(())
+        let requests = &mut self.eventloop.pending;
+        requests.push_back(Request::Subscribe(Subscribe::new_many(filters)));
+        // After subscribing, so that no message is missed between the two.
+        if resumed && !self.other_filters.is_empty() {
+            requests.push_back(Request::Unsubscribe(Unsubscribe {
+                pkid: 0,
+                topics: self.other_filters.clone(),
+            }));
+        }
+    }
+
+    /// Let rumqttc accept the PUBREL packets of a resumed session.
+    ///
+    /// The broker repeats a PUBREL that was not answered when the last connection ended, or
+    /// sinqtt stopped. rumqttc knows only the packet ids of the current connection. It
+    /// would take the PUBREL for an error and end the connection, each time again.
+    fn accept_releases(&mut self) {
+        let state = &mut self.eventloop.state;
+        let events = std::mem::take(&mut state.events);
+        for packet_id in 1..=u16::MAX {
+            let mut publish = Publish::new("", QoS::ExactlyOnce, Vec::new());
+            publish.pkid = packet_id;
+            // Only marks the packet id. The answer is not sent, and there can be no error.
+            let _ = state.handle_incoming_packet(Packet::Publish(publish));
+            state.events.clear();
+        }
+        state.events = events;
     }
 
     /// Run the MQTT event loop and send messages to the provided channel.
@@ -248,41 +358,21 @@ impl MqttHandler {
                     info!("Connected to MQTT broker");
                     connected_once = true;
                     connected_at = Some(Instant::now());
-                    if connack.session_present && self.subscribed {
-                        // Subscribing again would only make the broker send all retained
-                        // messages again.
-                        debug!("The broker resumed the session with its subscriptions");
-                    } else if let Err(e) = self.subscribe_topics() {
-                        error!("Failed to subscribe to topics: {}", e);
-                    }
+                    self.connected(connack.session_present);
                 }
-                Ok(Event::Incoming(Packet::SubAck(suback))) => self.check_suback(&suback),
-                Ok(Event::Incoming(Packet::Publish(publish))) => {
-                    let Some(msg) = self.receive(publish) else {
-                        continue;
-                    };
-                    // The broker already has the acknowledgement, so the message must not
-                    // be dropped here. Processing never waits, so there is room soon.
-                    if tx.send(msg).await.is_err() {
+                Ok(event) => {
+                    if self.handle(event, &tx).await.is_err() {
                         warn!("Message receiver dropped, stopping MQTT handler");
                         return Ok(());
                     }
                 }
-                Ok(Event::Incoming(Packet::PingResp)) => {
-                    debug!("Ping response received");
-                }
-                Ok(Event::Incoming(Packet::Disconnect)) => {
-                    warn!("Disconnected by MQTT broker");
-                }
-                Ok(Event::Outgoing(_)) => {
-                    // Outgoing events are internal, ignore
-                }
-                Ok(event) => {
-                    debug!("MQTT event: {:?}", event);
-                }
                 Err(e) => {
                     if !connected_once {
                         return Err(e.into());
+                    }
+                    if self.handle_remaining(&tx).await.is_err() {
+                        warn!("Message receiver dropped, stopping MQTT handler");
+                        return Ok(());
                     }
                     if connected_at
                         .take()
@@ -305,6 +395,58 @@ impl MqttHandler {
         }
 
         self.shutdown(&tx).await;
+        Ok(())
+    }
+
+    /// Handle an event of an established connection. Fails if nobody receives messages any
+    /// more.
+    async fn handle(
+        &mut self,
+        event: Event,
+        tx: &mpsc::Sender<MqttMessage>,
+    ) -> Result<(), mpsc::error::SendError<MqttMessage>> {
+        match event {
+            Event::Incoming(Packet::Publish(publish)) => {
+                if let Some(msg) = self.receive(publish) {
+                    // The broker already has the acknowledgement, so the message must not
+                    // be dropped here. Processing never waits, so there is room soon.
+                    tx.send(msg).await?;
+                }
+            }
+            Event::Incoming(Packet::SubAck(suback)) => self.check_suback(&suback),
+            Event::Incoming(Packet::PubRel(pubrel)) => {
+                if let Some(unconfirmed) = &mut self.unconfirmed {
+                    unconfirmed.released(pubrel.pkid);
+                }
+            }
+            Event::Outgoing(Outgoing::PingReq) => {
+                if let Some(unconfirmed) = &mut self.unconfirmed {
+                    unconfirmed.ping_sent();
+                }
+            }
+            Event::Incoming(Packet::PingResp) => {
+                debug!("Ping response received");
+                if let Some(unconfirmed) = &mut self.unconfirmed {
+                    unconfirmed.ping_answered();
+                }
+            }
+            Event::Incoming(Packet::Disconnect) => warn!("Disconnected by MQTT broker"),
+            Event::Incoming(packet) => debug!("MQTT packet: {packet:?}"),
+            Event::Outgoing(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Handle what rumqttc read together with the end of the connection. It would return
+    /// these events only after the next connection, so the messages would get a wrong time
+    /// of receipt, and would be lost if sinqtt stops before.
+    async fn handle_remaining(
+        &mut self,
+        tx: &mpsc::Sender<MqttMessage>,
+    ) -> Result<(), mpsc::error::SendError<MqttMessage>> {
+        for event in std::mem::take(&mut self.eventloop.state.events) {
+            self.handle(event, tx).await?;
+        }
         Ok(())
     }
 
@@ -336,12 +478,28 @@ impl MqttHandler {
     }
 
     /// Turn a received packet into a message, or `None` if it is to be skipped.
-    fn receive(&self, publish: Publish) -> Option<MqttMessage> {
+    fn receive(&mut self, publish: Publish) -> Option<MqttMessage> {
         let size = publish.payload.len();
         debug!(
             "Received message on topic: {} ({size} bytes)",
             publish.topic
         );
+        if self.disconnected && self.unconfirmed.is_some() && publish.qos != QoS::AtMostOnce {
+            debug!(
+                "Leaving a message for the next start on topic: {}",
+                publish.topic
+            );
+            return None;
+        }
+        if let Some(unconfirmed) = &mut self.unconfirmed
+            && unconfirmed.is_copy(&publish)
+        {
+            debug!(
+                "Skipped a message that the broker sent again on topic: {}",
+                publish.topic
+            );
+            return None;
+        }
         if size > MAX_PAYLOAD_SIZE {
             warn!(
                 "Skipped a message of {size} bytes on topic {}: the limit is {MAX_PAYLOAD_SIZE} bytes",
@@ -363,8 +521,15 @@ impl MqttHandler {
         })
     }
 
-    /// Send DISCONNECT to the broker and give the event loop a moment to flush it.
+    /// Send DISCONNECT to the broker and wait until it closes the connection.
+    ///
+    /// Closing it here could reset the connection, if there is something left to read. The
+    /// broker would then lose the last acknowledgements and send these messages again.
     async fn shutdown(&mut self, tx: &mpsc::Sender<MqttMessage>) {
+        if self.eventloop.network.is_none() {
+            // Polling would connect again.
+            return;
+        }
         info!("Disconnecting from MQTT broker");
         if self.client.try_disconnect().is_err() {
             return;
@@ -372,16 +537,16 @@ impl MqttHandler {
         let flush = async {
             loop {
                 match self.eventloop.poll().await {
-                    Ok(Event::Outgoing(Outgoing::Disconnect)) | Err(_) => break,
-                    // Messages read before the DISCONNECT are already acknowledged.
-                    Ok(Event::Incoming(Packet::Publish(publish))) => {
-                        if let Some(msg) = self.receive(publish)
-                            && tx.send(msg).await.is_err()
-                        {
+                    Ok(Event::Outgoing(Outgoing::Disconnect)) => self.disconnected = true,
+                    Err(_) => {
+                        self.disconnected = true;
+                        break;
+                    }
+                    Ok(event) => {
+                        if self.handle(event, tx).await.is_err() {
                             break;
                         }
                     }
-                    Ok(_) => {}
                 }
             }
         };
@@ -390,6 +555,9 @@ impl MqttHandler {
             .is_err()
         {
             debug!("Timed out waiting for MQTT disconnect");
+        }
+        if self.handle_remaining(tx).await.is_err() {
+            warn!("Message receiver dropped, stopping MQTT handler");
         }
     }
 
@@ -485,13 +653,9 @@ mod tests {
     }
 
     fn make_handler(config: &MqttConfig, connection: usize) -> Result<MqttHandler, SinqttError> {
-        let subscriptions = ["a/#", "b/+"]
-            .map(|filter| Subscription {
-                filter: filter.to_string(),
-                qos: 1,
-            })
-            .to_vec();
-        MqttHandler::new(config, connection, subscriptions, ReceiveClock::default())
+        // The first connection has a/+/c and b/+, the second one a/b/+.
+        let plan = SubscriptionPlan::new([("a/+/c", 1), ("a/b/+", 1), ("b/+", 1)]);
+        MqttHandler::new(config, &plan, connection, ReceiveClock::default())
     }
 
     fn publish(topic: &str, payload: Vec<u8>, retain: bool) -> Publish {
@@ -540,7 +704,7 @@ mod tests {
 
     #[test]
     fn test_receive_skips_too_large_payloads() {
-        let handler = make_handler(&make_config("localhost", 1883), 1).expect("handler");
+        let mut handler = make_handler(&make_config("localhost", 1883), 1).expect("handler");
         let msg = handler
             .receive(publish("a/b", vec![b'x'; MAX_PAYLOAD_SIZE], false))
             .expect("a payload of the largest size is processed");
@@ -552,18 +716,82 @@ mod tests {
     #[test]
     fn test_receive_skips_retained_messages_if_configured() {
         let mut config = make_config("localhost", 1883);
-        let handler = make_handler(&config, 0).expect("handler");
+        let mut handler = make_handler(&config, 0).expect("handler");
         let msg = handler.receive(publish("a", b"1".to_vec(), true));
         assert!(msg.is_some_and(|msg| msg.retain));
 
         config.skip_retained = true;
-        let handler = make_handler(&config, 0).expect("handler");
+        let mut handler = make_handler(&config, 0).expect("handler");
         assert!(handler.receive(publish("a", b"1".to_vec(), true)).is_none());
         assert!(
             handler
                 .receive(publish("a", b"1".to_vec(), false))
                 .is_some()
         );
+    }
+
+    /// Whether each of the messages, given as (packet id, payload, DUP), is a copy.
+    fn copies<const N: usize>(
+        unconfirmed: &mut Unconfirmed,
+        messages: [(u16, &str, bool); N],
+    ) -> [bool; N] {
+        messages.map(|(packet_id, payload, dup)| {
+            let mut publish = publish("a", payload.into(), false);
+            publish.pkid = packet_id;
+            publish.dup = dup;
+            unconfirmed.is_copy(&publish)
+        })
+    }
+
+    #[test]
+    fn test_repeated_messages_are_recognized() {
+        let mut unconfirmed = Unconfirmed::default();
+        assert_eq!(
+            copies(
+                &mut unconfirmed,
+                [
+                    (1, "x", false),
+                    (1, "x", true),
+                    // Again after another broken connection.
+                    (1, "x", true),
+                    // Marked as a duplicate, but the first copy was lost on its way.
+                    (2, "x", true),
+                    // Another message with an id that is free again.
+                    (1, "y", true),
+                    (1, "y", false),
+                ]
+            ),
+            [false, true, true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn test_acknowledged_messages_are_forgotten() {
+        let mut unconfirmed = Unconfirmed::default();
+        copies(&mut unconfirmed, [(1, "x", false)]);
+        unconfirmed.ping_sent();
+        // The broker may have sent it before it read the ping.
+        copies(&mut unconfirmed, [(2, "x", false)]);
+        assert_eq!(copies(&mut unconfirmed, [(1, "x", true)]), [true]);
+
+        let mut unconfirmed = Unconfirmed::default();
+        copies(&mut unconfirmed, [(1, "x", false)]);
+        unconfirmed.ping_sent();
+        copies(&mut unconfirmed, [(2, "x", false), (3, "x", false)]);
+        unconfirmed.ping_answered();
+        unconfirmed.released(3);
+        // The broker has the acknowledgements of 1 and 3, so these are new messages with
+        // the same value.
+        assert_eq!(
+            copies(
+                &mut unconfirmed,
+                [(1, "x", true), (2, "x", true), (3, "x", true)]
+            ),
+            [false, true, false]
+        );
+
+        unconfirmed.clear();
+        assert_eq!(copies(&mut unconfirmed, [(2, "x", true)]), [false]);
     }
 
     #[test]

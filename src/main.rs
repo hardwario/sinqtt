@@ -9,6 +9,7 @@ use sinqtt::bridge::{
 use sinqtt::cli::Args;
 use sinqtt::error::{SinqttError, error_chain};
 use sinqtt::{Config, load_config};
+use std::cell::Cell;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -147,13 +148,8 @@ async fn run_bridge(config: &Config, cancel: CancellationToken) -> Result<(), Si
         );
     }
     let clock = ReceiveClock::default();
-    let mqtt = plan
-        .connections()
-        .iter()
-        .enumerate()
-        .map(|(index, subscriptions)| {
-            MqttHandler::new(&config.mqtt, index, subscriptions.clone(), clock.clone())
-        })
+    let mqtt = (0..plan.connections().len())
+        .map(|connection| MqttHandler::new(&config.mqtt, &plan, connection, clock.clone()))
         .collect::<Result<Vec<_>, _>>()?;
 
     let buffer = Arc::new(WriteBuffer::new(MAX_BUFFERED_LINES, MAX_BUFFERED_BYTES));
@@ -260,6 +256,9 @@ struct Pipeline {
     /// The configured points, with their specs parsed once here rather than
     /// for every message, and the connection that receives their messages.
     points: Vec<(usize, CompiledPoint)>,
+    /// Set until a message shows that a kept session has subscriptions which are not in
+    /// the configuration.
+    trusts_session: Cell<bool>,
 }
 
 impl Pipeline {
@@ -285,6 +284,8 @@ impl Pipeline {
                     Some((connection, compiled))
                 })
                 .collect(),
+            // Without a client id, every session is new.
+            trusts_session: Cell::new(config.mqtt.client_id.is_some()),
         }
     }
 
@@ -293,7 +294,7 @@ impl Pipeline {
     fn process_message(&self, msg: &MqttMessage) {
         debug!("Processing message on topic: {}", msg.topic);
 
-        let matching: Vec<&CompiledPoint> = self
+        let subscribed: Vec<&CompiledPoint> = self
             .points
             .iter()
             // If filters overlap, the other connection has its own copy of the message.
@@ -303,6 +304,15 @@ impl Pipeline {
                 self.processor
                     .topic_matches(&point.config().topic, &msg.topic)
             })
+            .collect();
+        if subscribed.is_empty() && self.trusts_session.replace(false) {
+            warn!(
+                "Ignoring messages on topic {}, which no point uses. The broker still has subscriptions from an earlier configuration, and could deliver messages twice because of them. Use a new client_id, or remove the session in the broker",
+                msg.topic
+            );
+        }
+        let matching: Vec<&CompiledPoint> = subscribed
+            .into_iter()
             .filter(|point| {
                 let matches = point.schedule_matches();
                 if !matches {
