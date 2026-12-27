@@ -284,7 +284,7 @@ influxdb:
 ```
 
 - `host` can include a port, which takes precedence over `port`, and a path, for a server behind a reverse proxy: `https://example.com:443/influxdb`.
-- Without a scheme, `host` uses plain HTTP. For HTTPS, sinqtt checks the server certificate with the operating system's trust store, so on Linux the `ca-certificates` package (or equivalent) must be installed.
+- Without a scheme, `host` uses plain HTTP. For HTTPS, sinqtt checks the server certificate with the operating system's trust store, so on Linux the `ca-certificates` package (or equivalent) must be installed. Without it, sinqtt does not start, even if it uses only plain HTTP.
 - sinqtt writes with the InfluxDB 3 API (`/api/v3/write_lp`). If the server does not provide it (HTTP 404 or 405, or the HTTP 200 with which InfluxDB 2 serves its web interface), it switches to the v2 API (`/api/v2/write`), which InfluxDB 2.x, InfluxDB Cloud and InfluxDB 3 provide. The first successful write decides, and the log shows which API is used.
 - `host` must be the server's final address. Redirects are followed only if they repeat the write (HTTP 307 and 308). Any other redirect, for example from HTTP to HTTPS or to a login page, is an error, and the log shows where the server redirects to.
 
